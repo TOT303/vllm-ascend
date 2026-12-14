@@ -53,6 +53,7 @@
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
+#include "common/include/pd_quota.h"
 #include <c10/core/Device.h>
 #include <c10/core/Scalar.h>
 #include <c10/util/Exception.h>
@@ -2774,6 +2775,15 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+
+    // Concurrent prefill/decode in one process: per-thread AI Core budget.
+    // Python sets it right before a phase enqueues its kernels; tiling clamps
+    // every SetBlockDim to it (see common/include/pd_quota.h).
+    ops.def("set_pd_cores(int cores) -> ()",
+            [](int64_t cores) { vllm_ascend::pd::SetPdCoreQuota(static_cast<int32_t>(cores)); });
+    ops.def("get_pd_cores() -> int",
+            []() -> int64_t { return static_cast<int64_t>(vllm_ascend::pd::GetPdCoreQuota()); });
+
     ops.def(
         "npu_causal_conv1d_310(Tensor x, "
         "                         Tensor weight, "
@@ -2854,6 +2864,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+
+    // Concurrent prefill/decode in one process: per-thread AI Core budget.
+    // Python sets it right before a phase enqueues its kernels; tiling clamps
+    // every SetBlockDim to it (see common/include/pd_quota.h).
+    ops.def("set_pd_cores(int cores) -> ()",
+            [](int64_t cores) { vllm_ascend::pd::SetPdCoreQuota(static_cast<int32_t>(cores)); });
+    ops.def("get_pd_cores() -> int",
+            []() -> int64_t { return static_cast<int64_t>(vllm_ascend::pd::GetPdCoreQuota()); });
 
     // vLLM-Ascend custom ops
     // Gemma RmsNorm

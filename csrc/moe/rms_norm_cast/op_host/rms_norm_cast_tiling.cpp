@@ -4,6 +4,7 @@
  */
 #include "rms_norm_cast_tiling.h"
 #include "log/ops_log.h"
+#include "pd_quota.h"
 #include <algorithm>
 
 namespace optiling {
@@ -56,7 +57,10 @@ ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
     OP_CHECK_IF(dtype != ge::DT_FLOAT16 && dtype != ge::DT_BF16,
                 OP_LOGE(context, "x only supports float16 and bfloat16"), return ge::GRAPH_FAILED);
     context->SetTilingKey(dtype == ge::DT_FLOAT16 ? FP16_KEY : BF16_KEY);
-    context->SetBlockDim(used_core_num);
+    // Concurrent prefill/decode: never claim more AI Cores than this thread's
+    // budget leaves to it, so the other phase keeps running in parallel.
+    // A budget of 0 (the default, i.e. no PD split) keeps the value as is.
+    context->SetBlockDim(vllm_ascend::pd::ClampBlockDimByQuota(used_core_num));
 
     RmsNormCastTilingData tiling;
     tiling.set_num_row(num_row);

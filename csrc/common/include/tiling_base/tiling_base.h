@@ -20,6 +20,7 @@
 #include <graph/utils/type_utils.h>
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/error_log.h"
+#include "pd_quota.h"
 
 #ifdef ASCENDC_OP_TEST
 #define ASCENDC_EXTERN_C extern "C"
@@ -179,6 +180,15 @@ protected:
         }
         ration = aivCoreNum / aicCoreNum;
         return (sliceNum + (ration - 1)) / ration;
+    }
+
+    // Clamp a launch's block dim to the calling thread's concurrent-PD core
+    // budget; a budget of 0 (the default) leaves the value untouched. Wrap the
+    // SetBlockDim call with it so a prefill thread and a decode thread sharing
+    // one device never claim more AI Cores than their split allows.
+    static uint32_t PdClampBlockDim(uint32_t blockDim)
+    {
+        return vllm_ascend::pd::ClampBlockDimByQuota(blockDim);
     }
 
     template <typename T>
