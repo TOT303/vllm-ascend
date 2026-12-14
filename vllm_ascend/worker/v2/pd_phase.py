@@ -114,6 +114,44 @@ def _model_state(runner: Any) -> Any:
     return init_asecnd_model_state(runner.vllm_config, runner.model, encoder_cache, runner.device)
 
 
+def _phase_update_stream(runner: Any) -> Any:
+    """One graph parameter-update stream per phase.
+
+    ``update_stream`` carries the per-step rewrite of the graph parameters
+    (block table, seq lens) before each replay. It is a single stream by default,
+    so with two phases in flight both rewrites land on it and the second
+    overwrites the first's arguments while the first replay is still queued - a
+    wrong block table read by a correct kernel, i.e. no error and wrong tokens.
+
+    Returns ``None`` when the runner has no update stream, which is the case
+    unless full cudagraphs are enabled; then the graph path is not used at all
+    and the value is simply carried along.
+    """
+    if getattr(runner, "update_stream", None) is None:
+        return None
+    try:
+        import torch
+
+        return torch.npu.Stream(device=runner.device)
+    except Exception:
+        # No NPU stream available (import smoke tests): keep the shared one.
+        return getattr(runner, "update_stream", None)
+
+
+def _graph_manager_owner(worker: Any):
+    def resolve(_runner: Any) -> Any:
+        return getattr(worker, "graph_manager", None) or getattr(_runner, "cudagraph_manager", None)
+
+    return resolve
+
+
+def _encoder_graph_owner(worker: Any):
+    def resolve(_runner: Any) -> Any:
+        return getattr(_runner, "encoder_manager", None)
+
+    return resolve
+
+
 def build_phase_bundles(worker: Any, cfg: PDRuntimeConfig) -> Dict[str, PhaseBundle]:
     """Build one :class:`PhaseBundle` per phase.
 
@@ -137,7 +175,14 @@ def build_phase_bundles(worker: Any, cfg: PDRuntimeConfig) -> Dict[str, PhaseBun
                 "model_state": _model_state(runner),
                 # Produced and consumed inside one execute_model() call.
                 "execute_model_state": None,
+                # Per-phase so the two graph parameter rewrites cannot interleave
+                # on one stream (see _phase_update_stream).
+                "update_stream": _phase_update_stream(runner),
             },
+            # Objects that cached a reference to the runner's attributes at
+            # construction time and therefore do not follow a reassignment.
+            mirror_owners=(_graph_manager_owner(worker), _encoder_graph_owner(worker)),
+            mirrored_attributes=("update_stream",),
         )
     return bundles
 

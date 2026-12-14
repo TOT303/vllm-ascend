@@ -62,5 +62,27 @@ class QuotaTest(unittest.TestCase):
             quota.split_for_side(20, 6, "sideways")
 
 
+class NativeBridgeTest(unittest.TestCase):
+    """The bridge must report "missing", never silently "0 cores".
+
+    0 is a legal value (unlimited), so a dead bridge and a working bridge are
+    indistinguishable from ``get_quota()`` alone. ``verify_native`` is what the
+    engine logs at start-up to tell them apart.
+    """
+
+    def test_verify_reports_missing_without_the_extension(self) -> None:
+        # No torch in this environment: the answer must be None, not False, so
+        # the caller can say "older build" rather than "broken".
+        self.assertIsNone(quota.verify_native())
+
+    def test_promote_is_safe_without_the_extension(self) -> None:
+        self.assertFalse(quota.promote_extension())
+        self.assertFalse(quota.promote_extension())  # idempotent, no raise
+
+    def test_extension_path_lookup_never_raises(self) -> None:
+        path = quota._extension_path()
+        self.assertTrue(path is None or isinstance(path, str))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from vllm_ascend.core.pd.config import PDRuntimeConfig
 from vllm_ascend.core.pd.handoff import DECODE, PREFILL
@@ -32,21 +32,47 @@ class PhaseBundle:
 
     ``attributes`` maps attribute names on the model runner to the values that
     phase must see while its forward is being prepared and enqueued.
+
+    ``mirrors`` handles the attributes that other long-lived objects copied out
+    of the runner at construction time. Reassigning ``runner.update_stream`` does
+    nothing to a graph manager that cached the old value, and that kind of stale
+    alias fails silently, so each entry names ``(owner, attribute)`` and gets the
+    same value pushed into it. Owners are resolved lazily through the callable in
+    ``mirror_owners`` so a bundle can be built before those objects exist.
     """
 
     phase: str
     attributes: Dict[str, Any] = field(default_factory=dict)
+    mirror_owners: Tuple[Callable[[Any], Any], ...] = ()
+    mirrored_attributes: Tuple[str, ...] = ()
 
-    def install(self, runner: Any) -> Dict[str, Any]:
-        previous: Dict[str, Any] = {}
+    def install(self, runner: Any) -> "_PreviousState":
+        previous = _PreviousState()
         for name, value in self.attributes.items():
-            previous[name] = getattr(runner, name, _MISSING)
+            previous.runner[name] = getattr(runner, name, _MISSING)
             setattr(runner, name, value)
+        for owner, name, value in self._mirror_pairs(runner):
+            previous.mirrors.append((owner, name, getattr(owner, name, _MISSING)))
+            setattr(owner, name, value)
         return previous
 
+    def _mirror_pairs(self, runner: Any):
+        if not self.mirror_owners or not self.mirrored_attributes:
+            return
+        for resolve in self.mirror_owners:
+            try:
+                owner = resolve(runner)
+            except Exception:
+                continue
+            if owner is None or owner is runner:
+                continue
+            for name in self.mirrored_attributes:
+                if name in self.attributes:
+                    yield owner, name, self.attributes[name]
+
     @staticmethod
-    def restore(runner: Any, previous: Dict[str, Any]) -> None:
-        for name, value in previous.items():
+    def restore(runner: Any, previous: "_PreviousState") -> None:
+        for name, value in previous.runner.items():
             if value is _MISSING:
                 try:
                     delattr(runner, name)
@@ -54,6 +80,25 @@ class PhaseBundle:
                     pass
             else:
                 setattr(runner, name, value)
+        for owner, name, value in reversed(previous.mirrors):
+            try:
+                if value is _MISSING:
+                    # The owner did not have the attribute before this install;
+                    # leaving our value behind would make the next phase's
+                    # install look like a no-op.
+                    delattr(owner, name)
+                else:
+                    setattr(owner, name, value)
+            except Exception:
+                pass
+
+
+@dataclass
+class _PreviousState:
+    """What a :meth:`PhaseBundle.install` overwrote, for exact restoration."""
+
+    runner: Dict[str, Any] = field(default_factory=dict)
+    mirrors: List[Tuple[Any, str, Any]] = field(default_factory=list)
 
 
 class _Missing:

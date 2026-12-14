@@ -90,6 +90,15 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
 endif()
 
+# The PD AI-Core quota is a thread-local variable shared between this module
+# (which owns the setter) and the op host libraries (where tiling reads it).
+# It must be defined exactly once, and this is that one place: the op host
+# libraries keep an undefined reference and resolve it here at load time.
+# Adding this file to csrc/CMakeLists.txt as well would silently reintroduce
+# the per-DSO copy bug, so do not.
+list(APPEND VLLM_ASCEND_SRC
+  ${CMAKE_CURRENT_SOURCE_DIR}/csrc/common/pd_quota.cpp)
+
 # Sparse KV cache offloading is currently supported on Atlas A3 only.
 if(SOC_VERSION MATCHES "ascend910_93.*")
   find_package(OpenMP REQUIRED)

@@ -104,6 +104,8 @@ class PDRuntimeConfig:
     slo_deadband: float = 0.1
     slo_headroom_ratio: float = 0.2
     decode_core_elasticity: float = 0.5
+    graph_memory_reserve_ratio: float = 1.0
+    phase_scratch_bytes: int = 16 * 1024 * 1024
 
     def __post_init__(self) -> None:
         if self.min_prefill_cores < 0 or self.min_decode_cores < 0:
@@ -128,6 +130,10 @@ class PDRuntimeConfig:
             raise ValueError("slo_headroom_ratio must be in [0, 1)")
         if not 0.0 < self.decode_core_elasticity <= 1.0:
             raise ValueError("decode_core_elasticity must be in (0, 1]")
+        if self.graph_memory_reserve_ratio < 0.0:
+            raise ValueError("graph_memory_reserve_ratio must be non-negative")
+        if self.phase_scratch_bytes < 0:
+            raise ValueError("phase_scratch_bytes must be non-negative")
 
     @property
     def buckets(self) -> tuple[int, ...]:
@@ -205,6 +211,13 @@ class PDRuntimeConfig:
             ),
             decode_core_elasticity=_as_float(
                 pick("DECODE_CORE_ELASTICITY", "pd_decode_core_elasticity"), defaults.decode_core_elasticity
+            ),
+            graph_memory_reserve_ratio=_as_float(
+                pick("GRAPH_MEMORY_RESERVE_RATIO", "pd_graph_memory_reserve_ratio"),
+                defaults.graph_memory_reserve_ratio,
+            ),
+            phase_scratch_bytes=_as_int(
+                pick("PHASE_SCRATCH_BYTES", "pd_phase_scratch_bytes"), defaults.phase_scratch_bytes
             ),
         )
 

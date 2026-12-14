@@ -28,7 +28,7 @@ to know about them.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from vllm.logger import logger
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -147,13 +147,48 @@ class PDPhaseScheduler(Scheduler):
         return tuple(ids)
 
     def _take_finished_prefills(self) -> List[str]:
+        """Requests whose prompt is fully computed and that decode must adopt.
+
+        A request whose prompt *is* its whole answer (``max_tokens`` reached on
+        the last prompt step, or an ``ignore_eos``-style short generation) is
+        already finished by ``update_from_output`` at this point: its blocks are
+        back in the pool and it is gone from ``requests``. Handing it off would
+        make decode re-run a step for it, and - because the pool may already have
+        handed those blocks to somebody else - read another request's KV. The
+        finished check therefore has to come before the handoff, not after.
+        """
         done: List[str] = []
         for req_id, request in list(self._awaiting_handoff.items()):
-            if request.num_computed_tokens >= request.num_prompt_tokens:
-                done.append(req_id)
-                del self._awaiting_handoff[req_id]
-                self._detach(req_id, request)
+            if request.num_computed_tokens < request.num_prompt_tokens:
+                continue
+            del self._awaiting_handoff[req_id]
+            if not self._still_owned(req_id, request):
+                continue
+            done.append(req_id)
+            self._detach(req_id, request)
         return done
+
+    def _still_owned(self, req_id: str, request: Request) -> bool:
+        """Whether this side still owns ``req_id`` after ``update_from_output``.
+
+        The authoritative signal is membership: vLLM's ``_free_request`` pops the
+        id out of ``requests`` when the request finishes or is aborted, and that
+        is also what returns its blocks to the pool. The status check is a
+        second, cheap guard for schedulers that defer the pop.
+        """
+        live = getattr(self, "requests", None)
+        if isinstance(live, Mapping) and req_id not in live:
+            return False
+        finished = {
+            getattr(RequestStatus, name)
+            for name in ("FINISHED_ABORTED", "FINISHED_IGNORED", "FINISHED_LENGTH_CAPPED", "FINISHED_STOPPED")
+            if hasattr(RequestStatus, name)
+        }
+        if getattr(request, "status", None) in finished:
+            return False
+        if req_id in self._handed_off:
+            return False
+        return True
 
     def _detach(self, req_id: str, request: Request) -> None:
         """Stop owning a request without freeing its KV.

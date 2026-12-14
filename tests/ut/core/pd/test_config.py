@@ -58,6 +58,27 @@ class PDRuntimeConfigTest(unittest.TestCase):
             PDRuntimeConfig(prefill_token_budget=0)
         with self.assertRaises(ValueError):
             PDRuntimeConfig(control_interval_ms=0)
+        with self.assertRaises(ValueError):
+            PDRuntimeConfig(graph_memory_reserve_ratio=-0.1)
+        with self.assertRaises(ValueError):
+            PDRuntimeConfig(phase_scratch_bytes=-1)
+
+    def test_pd_memory_reserve_knobs_are_configurable(self) -> None:
+        cfg = PDRuntimeConfig.from_env(
+            environ={
+                "VLLM_ASCEND_PD_GRAPH_MEMORY_RESERVE_RATIO": "0.5",
+                "VLLM_ASCEND_PD_PHASE_SCRATCH_BYTES": "1048576",
+            }
+        )
+        self.assertAlmostEqual(cfg.graph_memory_reserve_ratio, 0.5)
+        self.assertEqual(cfg.phase_scratch_bytes, 1048576)
+
+    def test_pd_memory_reserve_defaults_are_conservative(self) -> None:
+        cfg = PDRuntimeConfig()
+        # One extra activation peak of graph workspace, plus a flat allowance
+        # for the per-phase request state and input buffers.
+        self.assertAlmostEqual(cfg.graph_memory_reserve_ratio, 1.0)
+        self.assertEqual(cfg.phase_scratch_bytes, 16 * 1024 * 1024)
 
 
 if __name__ == "__main__":

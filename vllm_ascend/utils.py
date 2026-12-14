@@ -735,6 +735,30 @@ def aligned_16(tensor: torch.Tensor):
     return new_tensor
 
 
+def _promote_for_pd_quota() -> None:
+    """Put ``vllm_ascend_C`` in the global symbol scope when PD is enabled.
+
+    No-op unless ``VLLM_ASCEND_PD_ENABLE`` is set, so every other deployment
+    keeps the default import semantics. Failures are logged once and otherwise
+    ignored: a build that does not use the quota does not need this.
+    """
+    import os
+
+    if str(os.environ.get("VLLM_ASCEND_PD_ENABLE", "")).strip().lower() not in ("1", "true", "yes", "on"):
+        return
+    try:
+        from vllm_ascend.core.pd.quota import promote_extension
+
+        if not promote_extension():
+            logger.warning(
+                "Concurrent P/D: could not promote vllm_ascend_C to the global symbol scope. "
+                "The AI Core split will not reach operator tiling; check that the extension "
+                "was built with csrc/common/pd_quota.cpp."
+            )
+    except Exception:
+        pass
+
+
 def enable_custom_op():
     """
     Enable lazy init for vllm_ascend_C to avoid early initialization of CANN's RTS component.
@@ -759,6 +783,15 @@ def enable_custom_op():
         # isort: off
         # register custom ops into torch_library here
         import vllm_ascend.vllm_ascend_C  # type: ignore  # noqa: F401
+
+        # Concurrent P/D splits one device between two core threads by writing a
+        # thread-local AI Core budget that operator tiling reads. The variable
+        # lives in this extension and the op host libraries reference it as
+        # undefined, so it has to be in the global symbol scope *before* the
+        # first op host DSO is dlopen'd. CPython imports extensions RTLD_LOCAL,
+        # so without this the tiling would read 0 ("unlimited") and the split
+        # would silently not happen.
+        _promote_for_pd_quota()
 
         # register the meta implementation for custom kernel if necessary
         import vllm_ascend.meta_registration  # type: ignore  # noqa: F401

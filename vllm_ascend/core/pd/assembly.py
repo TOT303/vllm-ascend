@@ -28,6 +28,39 @@ from vllm_ascend.core.pd.runner import VLLMPhaseRunner
 from vllm_ascend.core.pd.scheduler import PDPhaseScheduler
 
 
+def _verify_core_split() -> None:
+    """Fail loudly when the AI Core split cannot reach operator tiling.
+
+    A dead bridge is indistinguishable from a working one at runtime, because
+    quota 0 is a legal value meaning "unlimited": the engine would schedule two
+    phases, report splits, and both would quietly use all cores. Checking once at
+    start-up turns that into a log line the operator can act on.
+    """
+    try:
+        from vllm_ascend.core.pd.quota import verify_native
+
+        ok = verify_native()
+    except Exception:
+        ok = None
+    if ok is True:
+        return
+
+    from vllm.logger import logger
+
+    if ok is None:
+        logger.warning(
+            "Concurrent P/D: the set_pd_cores custom op is not available, so operator tiling "
+            "will not see the AI Core split. Rebuild the extension (csrc/common/pd_quota.cpp) "
+            "and make sure vllm_ascend_C is imported before the first custom op runs."
+        )
+    else:
+        logger.error(
+            "Concurrent P/D: set_pd_cores did not round-trip, so the per-phase AI Core budget "
+            "is not being applied. Both phases will run on all cores and the split controller "
+            "will have no effect."
+        )
+
+
 def build_engine(
     worker: Any,
     prefill_scheduler: Any,
@@ -55,6 +88,8 @@ def build_engine(
         )
     prefill_scheduler.phase = "prefill"
     decode_scheduler = prefill_scheduler.spawn_decode()
+
+    _verify_core_split()
 
     from vllm_ascend.worker.v2.pd_phase import build_phase_bundles
 

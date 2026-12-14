@@ -119,12 +119,28 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
-        self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
+
+    # ``update_stream`` used to be copied from the model runner here, which made
+    # it a stale alias: rebinding ``model_runner.update_stream`` (as the
+    # concurrent P/D phase switcher does) left the manager holding the old
+    # stream, so both phases queued their per-step graph parameter updates onto
+    # the same stream and silently overwrote each other's block tables.
+    # Reading it through the model runner keeps the graph path on whichever
+    # stream the currently installed phase owns.
+    @property
+    def update_stream(self):
+        return getattr(self.model_runner, "update_stream", None)
+
+    @update_stream.setter
+    def update_stream(self, stream) -> None:
+        runner = getattr(self, "model_runner", None)
+        if runner is not None:
+            runner.update_stream = stream
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:

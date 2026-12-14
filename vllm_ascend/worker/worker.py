@@ -888,6 +888,39 @@ class NPUWorker(GPUWorker):
             self.available_kv_cache_memory_bytes,
         )
 
+        # Concurrent P/D captures a second set of ACL graphs (the decode budget
+        # is a different block dim, so the prefill graphs are not reusable) and
+        # capture happens *after* this budget is fixed, in
+        # compile_or_warm_up_model(). Without this reservation the second pool
+        # is allocated on top of a KV cache that already claimed every spare
+        # byte, and the process dies during startup with an OOM that looks like
+        # a model-size problem. Reserve before, not after, because the KV block
+        # count has to be decided here.
+        pd_reserve = self._pd_extra_memory_reserve()
+        if pd_reserve > 0:
+            # Never let the reservation take more than half the KV budget: a
+            # smaller cache is a throughput loss, no cache is a dead server.
+            cap = self.available_kv_cache_memory_bytes // 2
+            if pd_reserve > cap:
+                logger.warning(
+                    "Concurrent P/D: the %.2f GiB reservation for the second phase exceeds "
+                    "half of the %.2f GiB KV budget; capping it at %.2f GiB. Lower "
+                    "VLLM_ASCEND_PD_GRAPH_MEMORY_RESERVE_RATIO or use a smaller "
+                    "--max-num-batched-tokens if this is unexpected.",
+                    GiB(pd_reserve),
+                    GiB(self.available_kv_cache_memory_bytes),
+                    GiB(cap),
+                )
+                pd_reserve = cap
+            self.available_kv_cache_memory_bytes -= pd_reserve
+            logger.info_once(
+                "Concurrent P/D: reserved %.2f GiB for the second phase's graph pool "
+                "and per-phase buffers; KV cache budget reduced to %.2f GiB",
+                GiB(pd_reserve),
+                GiB(self.available_kv_cache_memory_bytes),
+                scope="local",
+            )
+
         logger.debug(profile_result)
         logger.info_once(
             "Available KV cache memory: %.2f GiB", GiB(self.available_kv_cache_memory_bytes), scope="local"
@@ -896,6 +929,30 @@ class NPUWorker(GPUWorker):
             self.available_kv_cache_memory_bytes
         )
         return self._apply_kvpp_memory_budget(self.available_kv_cache_memory_bytes)
+
+    def _pd_extra_memory_reserve(self) -> int:
+        """Extra memory concurrent P/D needs beyond the single-phase profile.
+
+        Only the second graph pool is material. The per-phase request state and
+        input buffers are on the order of a megabyte (``input_ids``,
+        ``positions`` and ``slot_mapping`` are ``max_num_tokens`` int64 each,
+        ``block_table`` is ``max_num_reqs * max_blocks`` int32), so they are
+        covered by a flat allowance rather than a per-request estimate.
+
+        Returns 0 unless PD concurrency is enabled, which keeps every existing
+        deployment on exactly the budget it had before.
+        """
+        try:
+            from vllm_ascend.core.pd.config import PDRuntimeConfig
+
+            cfg = PDRuntimeConfig.from_vllm_config(self.vllm_config)
+        except Exception:
+            return 0
+        if not cfg.enabled:
+            return 0
+        activation = int(getattr(self, "peak_activation_memory", 0) or 0)
+        graph = int(activation * float(cfg.graph_memory_reserve_ratio))
+        return max(0, graph) + max(0, int(cfg.phase_scratch_bytes))
 
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
         """Scale the KV cache budget for vllm main's multi-group layout.

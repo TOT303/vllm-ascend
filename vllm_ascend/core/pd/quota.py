@@ -24,6 +24,65 @@ from typing import Iterator, Optional, Sequence
 
 _STATE = threading.local()
 
+# The quota variable lives in ``vllm_ascend_C``; the op host libraries keep an
+# undefined reference and let the dynamic loader resolve it. That only works if
+# ``vllm_ascend_C`` was loaded with RTLD_GLOBAL. CPython imports extension
+# modules with RTLD_LOCAL, so the symbols are *not* in the global scope by
+# default and every tiling call would read 0 ("unlimited") without any error.
+# Re-opening the already-loaded object with RTLD_GLOBAL promotes it in place;
+# this is the same trick ``distributed/eplb/hixl_compat.py`` uses for HIXL.
+_PROMOTED = False
+
+
+def _extension_path() -> Optional[str]:
+    try:
+        from vllm.utils.system_utils import find_loaded_library
+    except Exception:
+        find_loaded_library = None  # type: ignore[assignment]
+    if find_loaded_library is not None:
+        try:
+            return find_loaded_library("vllm_ascend_C")
+        except Exception:
+            return None
+    # Fallback for environments without the vLLM helper: /proc/self/maps.
+    try:
+        with open("/proc/self/maps", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if "vllm_ascend_C" in line and ".so" in line:
+                    return line.split()[-1]
+    except OSError:
+        pass
+    return None
+
+
+def promote_extension(RTLD_GLOBAL: int = 0x00100) -> bool:
+    """Make ``vllm_ascend_C`` symbols visible to the op host libraries.
+
+    Idempotent and best-effort: returns True when the import object is known to
+    be in the global scope. Called before the first ``set_pd_cores`` so that a
+    failure shows up here instead of as a silently ignored quota.
+    """
+    global _PROMOTED
+    if _PROMOTED:
+        return True
+    try:
+        import ctypes
+        import torch  # noqa: F401  (ensures the extension is loaded)
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+    except Exception:
+        return False
+    path = _extension_path()
+    if not path:
+        return False
+    try:
+        # Re-opening an already-loaded DSO does not load it twice; it only adds
+        # it to the global scope, which is exactly what is needed here.
+        ctypes.CDLL(path, mode=getattr(ctypes, "RTLD_GLOBAL", RTLD_GLOBAL))
+    except Exception:
+        return False
+    _PROMOTED = True
+    return True
+
 
 def _native_set(n: int) -> bool:
     try:
@@ -36,6 +95,7 @@ def _native_set(n: int) -> bool:
         return False
     if op is None:
         return False
+    promote_extension()
     try:
         op(int(n))
     except Exception:
@@ -58,6 +118,28 @@ def _native_get() -> Optional[int]:
         return int(op())
     except Exception:
         return None
+
+
+def verify_native(probe: int = 7) -> Optional[bool]:
+    """Round-trip the native setter/getter to prove the bridge is alive.
+
+    ``None`` means the extension is missing (older build); ``False`` means the
+    ops exist but the value did not survive the trip. Either way the caller
+    should log it once at startup: a dead bridge is invisible at runtime because
+    quota 0 is a valid "unlimited" value.
+    """
+    if not promote_extension():
+        return None
+    if not _native_set(probe):
+        return None
+    got = _native_get()
+    if got is None:
+        return None
+    try:
+        clear_quota()
+    except Exception:
+        pass
+    return got == int(probe)
 
 
 def set_quota(cores: int) -> None:

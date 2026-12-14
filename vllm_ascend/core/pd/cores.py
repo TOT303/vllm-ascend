@@ -37,7 +37,7 @@ class BatchHandle(Protocol):
 
     def get_output(self, block: bool = False) -> Optional[Any]:
         """Return the result, or ``None`` when the device is still working."""
-
+ 
     @property
     def ready_probe(self) -> Optional[Any]:
         """Object with ``query()`` used to publish per-request readiness."""

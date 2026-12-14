@@ -98,6 +98,74 @@ class SwitchLockScopeTest(unittest.TestCase):
         self.assertFalse(hasattr(runner, "scratch"))
 
 
+class MirrorTest(unittest.TestCase):
+    """Objects that cached a runner attribute must follow a reassignment."""
+
+    class _Owner:
+        def __init__(self, stream) -> None:
+            self.update_stream = stream
+
+    def _bundle(self, manager) -> PhaseBundle:
+        return PhaseBundle(
+            phase=PREFILL,
+            attributes={"update_stream": "phase-stream"},
+            mirror_owners=(lambda runner: manager,),
+            mirrored_attributes=("update_stream",),
+        )
+
+    def test_cached_alias_follows_the_bundle(self) -> None:
+        runner = _RunnerState()
+        runner.update_stream = "shared"
+        manager = self._Owner("shared")  # captured at construction, like the real one
+        bundle = self._bundle(manager)
+
+        previous = bundle.install(runner)
+        self.assertEqual(runner.update_stream, "phase-stream")
+        self.assertEqual(manager.update_stream, "phase-stream")
+
+        bundle.restore(runner, previous)
+        self.assertEqual(runner.update_stream, "shared")
+        self.assertEqual(manager.update_stream, "shared")
+
+    def test_unresolvable_owner_is_skipped(self) -> None:
+        runner = _RunnerState()
+        runner.update_stream = "shared"
+
+        def boom(_runner):
+            raise AttributeError("graph manager not created yet")
+
+        bundle = PhaseBundle(
+            phase=PREFILL,
+            attributes={"update_stream": "phase-stream"},
+            mirror_owners=(boom,),
+            mirrored_attributes=("update_stream",),
+        )
+        previous = bundle.install(runner)
+        self.assertEqual(runner.update_stream, "phase-stream")
+        bundle.restore(runner, previous)
+        self.assertEqual(runner.update_stream, "shared")
+
+    def test_owner_without_the_attribute_gains_it(self) -> None:
+        runner = _RunnerState()
+        runner.update_stream = "shared"
+
+        class Bare:
+            pass
+
+        bare = Bare()
+        bundle = PhaseBundle(
+            phase=DECODE,
+            attributes={"update_stream": "decode-stream"},
+            mirror_owners=(lambda _runner: bare,),
+            mirrored_attributes=("update_stream",),
+        )
+        previous = bundle.install(runner)
+        self.assertEqual(bare.update_stream, "decode-stream")
+        bundle.restore(runner, previous)
+        # Nothing to restore: the attribute did not exist before.
+        self.assertFalse(hasattr(bare, "update_stream"))
+
+
 class HandleTest(unittest.TestCase):
     """``get_output`` must forward ``block``; the default blocks the device."""
 
