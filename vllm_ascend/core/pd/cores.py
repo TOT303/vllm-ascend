@@ -103,6 +103,7 @@ class _CoreBase:
         stats: PhaseStats,
         quota_provider: Callable[[], int],
         stop_event: threading.Event,
+        state_change: Optional[Callable[[], None]] = None,
     ) -> None:
         self.cfg = cfg
         self.scheduler = scheduler
@@ -110,9 +111,22 @@ class _CoreBase:
         self.stats = stats
         self._quota_provider = quota_provider
         self._stop = stop_event
+        self._state_change = state_change
         self._thread: Optional[threading.Thread] = None
         self._inflight: List[BatchHandle] = []
+        self._handle_meta: dict = {}
+        self._wake_event = threading.Event()
+        self._executing = False
         self._last_error: Optional[BaseException] = None
+
+    def wake(self) -> None:
+        """Wake an idle phase thread after new work or a split change."""
+        self._wake_event.set()
+
+    def _notify_state_change(self) -> None:
+        """Notify the engine that work appeared or drained (event-driven split)."""
+        if self._state_change is not None:
+            self._state_change()
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
@@ -136,6 +150,9 @@ class _CoreBase:
     def _run(self) -> None:
         try:
             while not self._stop.is_set():
+                # Clear before probing work so a wake that races with the idle
+                # sleep is never lost (the add/push happened after this point).
+                self._wake_event.clear()
                 self.tick()
         except BaseException as exc:  # surfaced through ``last_error``
             self._last_error = exc
@@ -156,9 +173,21 @@ class _CoreBase:
         quota = self._quota_provider()
         with quota_scope(quota):
             self.harvest()
+            # Publish pending work before execute_model(): runner.execute() can
+            # block for tens of milliseconds (and during sampling), while the
+            # controller samples PhaseStats from another thread. Updating only
+            # at tick end made an actively prefilling phase look idle, so the
+            # controller held the previous decode-heavy split (2/18) and the
+            # whole prefill ran on 2 cores.
+            self.stats.set_queue_tokens(self.scheduler.queue_tokens())
+            self.stats.set_inflight(len(self._inflight))
+            self.stats.set_cores(quota)
             enqueued = self._maybe_enqueue()
         if enqueued is not None:
+            quota = getattr(self, "_enqueue_quota", None) or quota
             _trace(self.side, "enqueue", quota, _batch_tokens(enqueued))
+            if self._inflight:
+                self._handle_meta[id(self._inflight[-1])] = (_batch_tokens(enqueued), int(quota))
         elapsed_ms = (time.monotonic() - started) * 1000.0
         self.stats.set_queue_tokens(self.scheduler.queue_tokens())
         self.stats.set_inflight(len(self._inflight))
@@ -166,7 +195,18 @@ class _CoreBase:
         self.stats.note_step(_batch_tokens(enqueued), elapsed_ms, self._device_ms_last)
         self._device_ms_last = 0.0
         if enqueued is None:
-            self._idle()
+            if self._inflight:
+                # Waiting for an in-flight async forward. Decode can block on
+                # the phase-stream event instead of polling every 0.5 ms
+                # (thousands of wakeups per request); test doubles without a
+                # blocking wait keep the short probe.
+                if not self._wait_inflight():
+                    self._idle(0.0005)
+            else:
+                # No work and nothing in flight: sleep until explicitly woken
+                # (add_request / handoff push / shutdown). The bounded timeout
+                # is only a safety net.
+                self._idle(self._idle_timeout())
         return enqueued is not None
 
     _device_ms_last = 0.0
@@ -183,17 +223,45 @@ class _CoreBase:
             except Exception:
                 device_ms = 0.0
             self._device_ms_last = max(self._device_ms_last, device_ms)
+            tokens, cores = self._handle_meta.pop(id(handle), (0, 0))
+            if device_ms > 0.0 and tokens > 0 and cores > 0:
+                self.stats.note_device_step(tokens, device_ms, cores)
+            # Paired with the wall-time completion recorded in _on_output so
+            # the full-step TBT model sees both values from the same step.
+            self._last_step_sample = (tokens, device_ms, cores)
             self._on_output(output)
             _trace(self.side, "harvest", self._quota_provider(), 0)
 
     def _maybe_enqueue(self) -> Optional[Any]:
         raise NotImplementedError
 
+    def _run_execute(self, batch: Any, side: str, **kwargs: Any) -> BatchHandle:
+        """Run the blocking host launch, exposed to the controller as in-flight.
+
+        The handle is only appended after ``runner.execute()`` returns (it can
+        block for tens of milliseconds while launching/sampling), so without
+        this flag a periodic controller tick saw an empty inflight list and an
+        apparently idle phase and reassigned its cores mid-launch.
+        """
+        self._executing = True
+        try:
+            return self.runner.execute(batch, side, **kwargs)
+        finally:
+            self._executing = False
+
     def _on_output(self, output: Any) -> None:
         raise NotImplementedError
 
-    def _idle(self) -> None:
-        self._stop.wait(self.poll_interval_s)
+    def _idle_timeout(self) -> float:
+        """Safety-net sleep when idle; explicit wake handles the fast path."""
+        return 0.02
+
+    def _wait_inflight(self) -> bool:
+        """Block until in-flight work resolves; False falls back to polling."""
+        return False
+
+    def _idle(self, timeout: Optional[float] = None) -> None:
+        self._wake_event.wait(self.poll_interval_s if timeout is None else timeout)
 
     def _grammar_output(self, batch: Any) -> Any:
         """Structured-output bitmask for this step, if the scheduler produces one.
@@ -245,14 +313,25 @@ class PrefillCore(_CoreBase):
         reserve_provider: Optional[Callable[[], int]] = None,
         request_provider: Optional[Callable[[str], Any]] = None,
         arrival_provider: Optional[Callable[[str], Optional[float]]] = None,
+        state_change: Optional[Callable[[], None]] = None,
     ) -> None:
-        super().__init__(cfg, scheduler, runner, stats, quota_provider, stop_event)
+        super().__init__(
+            cfg, scheduler, runner, stats, quota_provider, stop_event, state_change=state_change
+        )
         self.handoff = handoff
         self.ownership = ownership
         self._reserve_provider = reserve_provider or (lambda: 0)
         self._request_provider = request_provider
         self._arrival_provider = arrival_provider
         self._backlog: List[HandoffItem] = []
+        self._coalesce_started_at: Optional[float] = None
+        self._coalesce_wait_s = 0.0
+        self._last_activity_at: Optional[float] = None
+
+    def _idle_timeout(self) -> float:
+        if self._coalesce_wait_s > 0.0:
+            return max(self._coalesce_wait_s, 0.0002)
+        return super()._idle_timeout()
 
     def _maybe_enqueue(self) -> Optional[Any]:
         # Publish whatever could not fit into the handoff last time.
@@ -264,20 +343,42 @@ class PrefillCore(_CoreBase):
         if self._inflight:
             return None
         if not self.scheduler.has_work():
+            self._coalesce_started_at = None
+            self._coalesce_wait_s = 0.0
             return None
+        now = time.monotonic()
+        coalesce_s = max(float(self.cfg.prefill_coalesce_ms), 0.0) / 1000.0
+        # Coalesce only when prefill transitions from idle to active. A chunked
+        # prefill that just produced an intermediate output (or a queued batch
+        # right behind the previous one) schedules immediately; adding a wait
+        # between chunks would stretch a single long prompt.
+        recent_activity = (
+            self._last_activity_at is not None
+            and (now - self._last_activity_at) < coalesce_s
+        )
+        if coalesce_s > 0.0 and not recent_activity:
+            if self._coalesce_started_at is None:
+                self._coalesce_started_at = now
+            elapsed = now - self._coalesce_started_at
+            if elapsed < coalesce_s:
+                self._coalesce_wait_s = coalesce_s - elapsed
+                return None
+        self._coalesce_started_at = None
+        self._coalesce_wait_s = 0.0
         batch = self.scheduler.schedule()
         if batch is None:
             return None
-        handle = self.runner.execute(batch, PREFILL, grammar_output=self._grammar_output(batch))
+        handle = self._run_execute(batch, PREFILL, grammar_output=self._grammar_output(batch))
         self._inflight.append(handle)
         return batch
 
     def _on_output(self, output: Any) -> None:
+        now = time.monotonic()
+        self._last_activity_at = now
         outgoing = self._admit_output(output)
         if not outgoing:
             return
         first_tokens = dict(iter_first_tokens(output, list(outgoing)))
-        now = time.monotonic()
         builder = getattr(self.scheduler, "handoff_item", None)
         for req_id in outgoing:
             ttft_ms = self._ttft_ms_of(req_id, now)
@@ -287,6 +388,10 @@ class PrefillCore(_CoreBase):
             if self.ownership.owner(req_id) == PREFILL:
                 self.ownership.transfer(req_id, PREFILL, DECODE)
             self._backlog.append(item)
+        # Update the split before the handoff becomes visible so decode starts
+        # its first step on the decoded-core budget, not on the prefill-heavy
+        # split that was active while prefill was running.
+        self._notify_state_change()
         self._flush_backlog()
 
     def _build_item(self, builder: Any, req_id: str, first_token: Optional[int], output: Any) -> HandoffItem:
@@ -345,13 +450,36 @@ class DecodeCore(_CoreBase):
         handoff: HandoffQueue,
         quota_provider: Callable[[], int],
         stop_event: threading.Event,
+        state_change: Optional[Callable[[], None]] = None,
     ) -> None:
-        super().__init__(cfg, scheduler, runner, stats, quota_provider, stop_event)
+        super().__init__(
+            cfg, scheduler, runner, stats, quota_provider, stop_event, state_change=state_change
+        )
         self.handoff = handoff
         self._last_decode_done_at: Optional[float] = None
 
+    def _idle_timeout(self) -> float:
+        # Pending handoffs become ready asynchronously; poll them briefly when
+        # present, otherwise rely on the explicit wake callback.
+        return 0.002 if self.handoff.pending_count else 0.02
+
+    def _wait_inflight(self) -> bool:
+        if not self._inflight:
+            return False
+        waiter = getattr(self._inflight[-1], "wait_ready", None)
+        if waiter is None:
+            return False
+        waiter()
+        return True
+
     def _maybe_enqueue(self) -> Optional[Any]:
-        self._admit_handoff()
+        self._enqueue_quota = None
+        admitted = self._admit_handoff()
+        if admitted:
+            # Handoff admission turns decode from idle to active; update the
+            # split synchronously and launch the first decode step under the
+            # refreshed decode quota instead of the prefill-heavy split.
+            self._notify_state_change()
         # Exactly one decode batch in flight. The scheduler folds a batch's
         # result back (advancing num_computed_tokens) only in process_outputs;
         # enqueuing a second batch before that would re-schedule the same request
@@ -364,23 +492,39 @@ class DecodeCore(_CoreBase):
         batch = self.scheduler.schedule()
         if batch is None:
             return None
-        handle = self.runner.execute(batch, DECODE, grammar_output=self._grammar_output(batch))
+        quota = self._quota_provider()
+        self._enqueue_quota = quota
+        with quota_scope(quota):
+            handle = self._run_execute(batch, DECODE, grammar_output=self._grammar_output(batch))
         self._inflight.append(handle)
         return batch
 
-    def _admit_handoff(self) -> None:
+    def _admit_handoff(self) -> bool:
         admit = getattr(self.scheduler, "admit_handoff", None)
         if admit is None:
-            return
+            return False
+        admitted = False
         for item in self.handoff.drain_ready():
             admit(item)
+            admitted = True
+        return admitted
 
     def _on_output(self, output: Any) -> None:
-        self._admit_output(output)
+        finished = self._admit_output(output)
         now = time.monotonic()
-        if self._last_decode_done_at is not None and self._inflight:
-            self.stats.note_itl((now - self._last_decode_done_at) * 1000.0)
+        # harvest() removes the completed handle from _inflight before calling
+        # _on_output, so checking self._inflight here would always be false and
+        # the ITL/TBT EWMA would never learn. With one decode batch in flight,
+        # the gap between consecutive completions is the per-request TBT.
+        if self._last_decode_done_at is not None:
+            itl_ms = (now - self._last_decode_done_at) * 1000.0
+            tokens, device_ms, cores = getattr(self, "_last_step_sample", (0, 0.0, 0))
+            self.stats.note_itl(
+                itl_ms, tokens=tokens, device_ms=device_ms, cores=cores
+            )
         self._last_decode_done_at = now
+        if finished:
+            self._notify_state_change()
 
 
 def _blocks_of(output: Any, req_id: str) -> tuple:

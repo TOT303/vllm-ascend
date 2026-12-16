@@ -40,6 +40,21 @@ class Ewma:
 
 
 @dataclass(frozen=True)
+class RequestView:
+    """Lightweight per-request observation used by the event controller.
+
+    Only the fields needed to project the next TTFT/TBT are copied; the
+    controller never touches scheduler objects directly from another thread.
+    """
+
+    req_id: str
+    phase: str
+    remaining_tokens: int = 0
+    context_tokens: int = 0
+    age_ms: float = 0.0
+
+
+@dataclass(frozen=True)
 class PhaseSnapshot:
     """Immutable view of one phase's load, safe to hand to the controller."""
 
@@ -53,6 +68,27 @@ class PhaseSnapshot:
     ttft_ms: float = 0.0
     cores: int = 0
     finished: int = 0
+    step_samples: int = 0
+    itl_samples: int = 0
+    ttft_samples: int = 0
+    requests: tuple = ()
+    # Last *completed* device forward sample (tokens, device time, cores used
+    # when it was enqueued). Unlike batch_tokens/device_ms this survives the
+    # phase going idle and pairs the right token count with the right device
+    # time for the predictive models.
+    device_samples: int = 0
+    last_step_tokens: int = 0
+    last_step_device_ms: float = 0.0
+    last_step_cores: int = 0
+    # Completed decode wall step paired with the device sample above:
+    # (itl_ms, tokens, device_ms, cores) captured in one lock update so the
+    # full-step TBT model can separate core-scaled device time from the fixed
+    # host/sampling overhead.
+    wall_samples: int = 0
+    last_wall_itl_ms: float = 0.0
+    last_wall_tokens: int = 0
+    last_wall_device_ms: float = 0.0
+    last_wall_cores: int = 0
 
     @property
     def is_idle(self) -> bool:
@@ -73,6 +109,18 @@ class PhaseStats:
         self._batch_tokens = 0
         self._cores = 0
         self._finished = 0
+        self._step_samples = 0
+        self._itl_samples = 0
+        self._ttft_samples = 0
+        self._device_samples = 0
+        self._last_step_tokens = 0
+        self._last_step_device_ms = 0.0
+        self._last_step_cores = 0
+        self._wall_samples = 0
+        self._last_wall_itl_ms = 0.0
+        self._last_wall_tokens = 0
+        self._last_wall_device_ms = 0.0
+        self._last_wall_cores = 0
         self._step = Ewma(alpha)
         self._device = Ewma(alpha)
         self._itl = Ewma(alpha)
@@ -96,10 +144,40 @@ class PhaseStats:
             self._batch_tokens = max(int(batch_tokens), 0)
             self._step.update(step_ms)
             self._device.update(device_ms)
+            if self._batch_tokens > 0:
+                self._step_samples += 1
 
-    def note_itl(self, itl_ms: float) -> None:
+    def note_device_step(self, tokens: int, device_ms: float, cores: int) -> None:
+        """Record one completed forward with its exact launch attributes.
+
+        Called from harvest() when the device result is ready, so tokens,
+        device duration and cores belong to the same step even if the phase is
+        already idle when the controller next scans.
+        """
+        if tokens <= 0 or device_ms <= 0.0 or cores <= 0:
+            return
+        with self._lock:
+            self._last_step_tokens = int(tokens)
+            self._last_step_device_ms = float(device_ms)
+            self._last_step_cores = int(cores)
+            self._device_samples += 1
+
+    def note_itl(
+        self,
+        itl_ms: float,
+        tokens: int = 0,
+        device_ms: float = 0.0,
+        cores: int = 0,
+    ) -> None:
         with self._lock:
             self._itl.update(itl_ms)
+            self._itl_samples += 1
+            if tokens > 0 and device_ms > 0.0 and cores > 0 and itl_ms > 0.0:
+                self._last_wall_itl_ms = float(itl_ms)
+                self._last_wall_tokens = int(tokens)
+                self._last_wall_device_ms = float(device_ms)
+                self._last_wall_cores = int(cores)
+                self._wall_samples += 1
 
     def note_ttft(self, ttft_ms: float) -> None:
         """Time from request arrival to its first token.
@@ -110,6 +188,7 @@ class PhaseStats:
         """
         with self._lock:
             self._ttft.update(ttft_ms)
+            self._ttft_samples += 1
 
     def note_finished(self, count: int = 1) -> None:
         with self._lock:
@@ -128,6 +207,18 @@ class PhaseStats:
                 ttft_ms=self._ttft.value or 0.0,
                 cores=self._cores,
                 finished=self._finished,
+                step_samples=self._step_samples,
+                itl_samples=self._itl_samples,
+                ttft_samples=self._ttft_samples,
+                device_samples=self._device_samples,
+                last_step_tokens=self._last_step_tokens,
+                last_step_device_ms=self._last_step_device_ms,
+                last_step_cores=self._last_step_cores,
+                wall_samples=self._wall_samples,
+                last_wall_itl_ms=self._last_wall_itl_ms,
+                last_wall_tokens=self._last_wall_tokens,
+                last_wall_device_ms=self._last_wall_device_ms,
+                last_wall_cores=self._last_wall_cores,
             )
 
 

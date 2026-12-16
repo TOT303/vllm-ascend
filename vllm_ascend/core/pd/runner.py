@@ -22,7 +22,9 @@ engine-side helpers) see the runner's ordinary attributes.
 from __future__ import annotations
 
 import inspect
+import os
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Protocol
 
@@ -221,6 +223,23 @@ class _Handle:
         self._resolved = resolved
         return self._resolved
 
+    def wait_ready(self) -> None:
+        """Block until this forward's output is resolvable (decode fast path).
+
+        Waits on the phase-stream completion event instead of letting the core
+        poll every 0.5 ms. Then resolves the output once so the next harvest
+        takes the cached value; a copy-stream D2H may still be finishing, so
+        the blocking get_output() call below waits only for that copy.
+        """
+        sync = getattr(self._done, "synchronize", None)
+        if callable(sync):
+            sync()
+        if self.get_output(block=False) is None:
+            try:
+                self.get_output(block=True)
+            except Exception:
+                pass
+
     @property
     def ready_probe(self) -> Any:
         return self._done
@@ -261,7 +280,17 @@ class StreamSet:
 
         pool = self._events[side]
         if len(pool) < 2:
-            pool.extend([torch.npu.Event(), torch.npu.Event()])
+            # device_ms is read via start.elapsed_time(done); torch_npu requires
+            # events to be created with timing enabled or that call raises and
+            # is swallowed, leaving every device sample at 0 so the predictive
+            # models never become ready.
+            try:
+                pool.extend([
+                    torch.npu.Event(enable_timing=True),
+                    torch.npu.Event(enable_timing=True),
+                ])
+            except TypeError:
+                pool.extend([torch.npu.Event(), torch.npu.Event()])
         return pool[0], pool[1]
 
 
@@ -289,6 +318,24 @@ class VLLMPhaseRunner:
         self._streams = streams or StreamSet(cfg)
         self._switcher: Optional[PhaseSwitcher] = None
         self._bundle_factory = bundle_factory
+        # Dynamic split: controller thread publishes the desired split; each
+        # phase thread applies its own side before launching work (stream limits
+        # and ACL graph selection are updated on the owning thread).
+        self._split_lock = threading.Lock()
+        self._desired_split: Optional[tuple[int, int]] = None
+        self._applied_side_split: Dict[str, int] = {}
+        self._static_split: Optional[tuple[int, int]] = None
+        # Runtime calibration signal: wall time spent applying a bucket on the
+        # owning phase thread. The event controller folds this into its lead
+        # time instead of relying on an offline estimate.
+        self._last_apply_ms: Dict[str, float] = {}
+        self._apply_ms_samples: Dict[str, list] = {PREFILL: [], DECODE: []}
+
+    def set_split(self, prefill_cores: int, decode_cores: int) -> None:
+        """Publish a dynamic split; applied lazily on each phase thread."""
+        if self._static_split is not None:
+            return
+        self._desired_split = (int(prefill_cores), int(decode_cores))
 
     def initialize(self) -> None:
         import torch  # noqa: F401  (stream creation needs torch_npu loaded)
@@ -311,6 +358,7 @@ class VLLMPhaseRunner:
         from vllm_ascend.worker.v2.pd_phase import apply_core_limit, static_core_split
 
         split = static_core_split()
+        self._static_split = split
         if split is not None:
             from vllm_ascend.core.pd.handoff import DECODE, PREFILL
 
@@ -318,9 +366,64 @@ class VLLMPhaseRunner:
             apply_core_limit(self._streams.stream(DECODE), split[1])
         self._switcher = PhaseSwitcher(runner, bundles)
 
+    def _apply_split_for_side(self, side: str) -> None:
+        """Apply the latest controller split on the calling phase thread.
+
+        Called while the phase bundle is active, so ``update_stream`` resolves
+        to this phase's stream. Prefill eager takes a stream limit; decode also
+        selects its pre-captured graph set and limits update_stream so FIA host
+        tiling matches the workspace captured for that bucket.
+        """
+        desired = self._desired_split
+        if desired is None or self._static_split is not None:
+            return
+        target = desired[0] if side == PREFILL else desired[1]
+        # Fast path: only this side's thread mutates its own entry, so a plain
+        # read avoids taking the lock on every decode step.
+        if self._applied_side_split.get(side) == target:
+            return
+        with self._split_lock:
+            if self._applied_side_split.get(side) == target:
+                return
+            apply_started = time.monotonic()
+            from vllm_ascend.worker.v2.pd_phase import apply_core_limit
+
+            apply_core_limit(self._streams.stream(side), target)
+            if side == DECODE:
+                runner = getattr(self._worker, "model_runner", self._worker)
+                update_stream = getattr(runner, "update_stream", None)
+                if update_stream is not None:
+                    apply_core_limit(update_stream, target)
+                manager = getattr(runner, "cudagraph_manager", None)
+                selector = getattr(manager, "set_pd_decode_cores", None)
+                if selector is not None and not selector(target):
+                    raise RuntimeError(
+                        f"PD dynamic split has no captured decode graph set for {target} cores"
+                    )
+            self._applied_side_split[side] = target
+            apply_ms = (time.monotonic() - apply_started) * 1000.0
+            self._last_apply_ms[side] = apply_ms
+            samples = self._apply_ms_samples[side]
+            samples.append(apply_ms)
+            if len(samples) > 16:
+                del samples[:-16]
+            from vllm.logger import logger
+
+            logger.info(
+                "PD dynamic split applied: side=%s prefill=%d decode=%d apply_ms=%.2f",
+                side,
+                desired[0],
+                desired[1],
+                apply_ms,
+            )
+
+    def last_apply_ms(self) -> float:
+        """Most recent dynamic-split application time in milliseconds."""
+        if not self._last_apply_ms:
+            return 0.0
+        return max(self._last_apply_ms.values())
+
     def execute(self, batch: Any, side: str, grammar_output: Any = None) -> _Handle:
-        import os
-        import time
         import torch
 
         if self._switcher is None:
@@ -328,24 +431,32 @@ class VLLMPhaseRunner:
         stream = self._streams.stream(side)
         start, done = self._streams.events(side)
         trace = os.environ.get("VLLM_ASCEND_PD_TRACE", "0") == "1"
-        t_enter = time.monotonic()
+        t_enter = time.monotonic() if trace else 0.0
         with torch.npu.stream(stream):
             start.record()
             with self._switcher.activate(side):
-                t_lock = time.monotonic()
+                if trace:
+                    t_apply_start = time.monotonic()
+                self._apply_split_for_side(side)
+                if trace:
+                    t_apply_end = time.monotonic()
                 output = self._worker.execute_model(batch)
-                t_fwd = time.monotonic()
+                if trace:
+                    t_fwd = time.monotonic()
                 output = self._maybe_sample(output, grammar_output)
-                t_sample = time.monotonic()
+                if trace:
+                    t_sample = time.monotonic()
             done.record()
         if trace:
             try:
                 from vllm.logger import logger
 
                 logger.info(
-                    "PD exec[%s] thread=%s lock_wait=%.1fms execute_model=%.1fms sample=%.1fms t=%.4f",
+                    "PD exec[%s] thread=%s lock_wait=%.1fms apply=%.1fms execute_model=%.1fms sample=%.1fms t=%.4f",
                     side, threading.current_thread().name,
-                    (t_lock - t_enter) * 1000, (t_fwd - t_lock) * 1000,
+                    (t_apply_start - t_enter) * 1000,
+                    (t_apply_end - t_apply_start) * 1000,
+                    (t_fwd - t_apply_end) * 1000,
                     (t_sample - t_fwd) * 1000, t_enter,
                 )
             except Exception:

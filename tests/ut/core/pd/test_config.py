@@ -27,6 +27,7 @@ class PDRuntimeConfigTest(unittest.TestCase):
                 "VLLM_ASCEND_PD_TOTAL_CORES": "20",
                 "VLLM_ASCEND_PD_CORE_BUCKETS": "2, 6,10",
                 "VLLM_ASCEND_PD_DECODE_SLO_MS": "35.5",
+                "VLLM_ASCEND_PD_PREFILL_COALESCE_MS": "2.5",
                 "VLLM_ASCEND_PD_STREAM_PRIORITY": "false",
             }
         )
@@ -34,6 +35,7 @@ class PDRuntimeConfigTest(unittest.TestCase):
         self.assertEqual(cfg.total_cores, 20)
         self.assertEqual(cfg.core_buckets, (2, 6, 10))
         self.assertAlmostEqual(cfg.decode_slo_ms, 35.5)
+        self.assertAlmostEqual(cfg.prefill_coalesce_ms, 2.5)
         self.assertFalse(cfg.stream_priority)
 
     def test_extra_config_wins_over_env(self) -> None:
@@ -46,16 +48,29 @@ class PDRuntimeConfigTest(unittest.TestCase):
     def test_buckets_are_clamped_to_bounds(self) -> None:
         cfg = PDRuntimeConfig(total_cores=20, min_prefill_cores=4, min_decode_cores=6)
         buckets = cfg.buckets
-        self.assertGreaterEqual(min(buckets), 4)
+        # Zero is the parked prefill bucket (decode gets all cores when prefill
+        # is idle); active splits still respect both core floors.
+        self.assertEqual(buckets[0], 0)
+        self.assertGreaterEqual(min(b for b in buckets if b > 0), 4)
         self.assertLessEqual(max(buckets), 14)
 
     def test_buckets_insert_bounds(self) -> None:
         cfg = PDRuntimeConfig(total_cores=20, core_buckets=(8, 12), min_prefill_cores=2, min_decode_cores=2)
-        self.assertEqual(cfg.buckets, (2, 8, 12, 18))
+        self.assertEqual(cfg.buckets, (0, 2, 8, 12, 18))
+
+    def test_default_buckets_include_full_core_decode(self) -> None:
+        cfg = PDRuntimeConfig(total_cores=20)
+        self.assertEqual(cfg.buckets, (0, 2, 10, 14, 18))
+        # prefill=0 -> decode=20 graph bucket must be captured.
+        self.assertIn(20, [20 - p for p in cfg.buckets if 20 - p > 0])
+        # prefill=14 -> decode=6 graph bucket must be captured.
+        self.assertIn(6, [20 - p for p in cfg.buckets if 20 - p > 0])
 
     def test_invalid_values_rejected(self) -> None:
         with self.assertRaises(ValueError):
             PDRuntimeConfig(prefill_token_budget=0)
+        with self.assertRaises(ValueError):
+            PDRuntimeConfig(prefill_coalesce_ms=-0.1)
         with self.assertRaises(ValueError):
             PDRuntimeConfig(control_interval_ms=0)
         with self.assertRaises(ValueError):

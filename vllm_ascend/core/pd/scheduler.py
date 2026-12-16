@@ -28,6 +28,7 @@ to know about them.
 
 from __future__ import annotations
 
+import copy
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from vllm.logger import logger
@@ -43,10 +44,43 @@ class PDPhaseScheduler(Scheduler):
     phase = PREFILL
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        original_args, original_kwargs = args, kwargs
+        # Each phase sizes its model-runner scratch buffers from its own token
+        # budget (prefill_token_budget / decode_token_budget). The scheduler
+        # must enforce the same cap, otherwise a large chunked-prefill batch
+        # can exceed the prefill input buffers; the model then sees a truncated
+        # query tensor while attention metadata still carries the full
+        # actual_seq_lengths (FIA error: queryT < actualSeqLengths[-1]).
+        try:
+            vllm_config = args[0] if args else kwargs.get("vllm_config")
+            if vllm_config is not None:
+                from vllm_ascend.core.pd.config import PDRuntimeConfig
+
+                cfg = PDRuntimeConfig.from_vllm_config(vllm_config)
+                if cfg.enabled:
+                    budget = int(cfg.prefill_token_budget if self.phase == PREFILL else cfg.decode_token_budget)
+                    sched_cfg = copy.copy(vllm_config.scheduler_config)
+                    cur_batched = int(sched_cfg.max_num_batched_tokens)
+                    budget = max(1, min(budget, cur_batched))
+                    sched_cfg.max_num_batched_tokens = budget
+                    cur_scheduled = sched_cfg.max_num_scheduled_tokens
+                    if cur_scheduled is None or int(cur_scheduled) > budget:
+                        sched_cfg.max_num_scheduled_tokens = budget
+                    phase_config = copy.copy(vllm_config)
+                    phase_config.scheduler_config = sched_cfg
+                    if args:
+                        args = (phase_config, *args[1:])
+                    else:
+                        kwargs = dict(kwargs)
+                        kwargs["vllm_config"] = phase_config
+        except Exception:
+            logger.exception("Concurrent PD: failed to apply per-phase scheduler token budget")
+            args, kwargs = original_args, original_kwargs
         super().__init__(*args, **kwargs)
-        # Replayed by spawn_decode(); see the module docstring.
-        self._init_args: Tuple[Any, ...] = args
-        self._init_kwargs: Dict[str, Any] = kwargs
+        # Replayed by spawn_decode(); see the module docstring. Keep the
+        # unmodified config so DecodeScheduler applies its own budget.
+        self._init_args: Tuple[Any, ...] = original_args
+        self._init_kwargs: Dict[str, Any] = original_kwargs
         self._last_scheduler_output: Any = None
         self._awaiting_handoff: Dict[str, Request] = {}
         # Requests whose KV now belongs to decode. Prefill must not schedule

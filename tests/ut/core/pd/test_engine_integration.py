@@ -367,8 +367,10 @@ class EngineIntegrationTest(unittest.TestCase):
 
     def test_each_phase_launches_under_its_own_quota(self) -> None:
         with Harness() as h:
-            # initial split is quantize(total/2) = 10 / 10 and the control loop
-            # is parked (control_interval_ms huge), so the split is deterministic.
+            # Pin the initial 10/10 split: add_request() now wakes the
+            # controller synchronously (peer_idle would otherwise move it).
+            h.engine._static_split = (10, 10)
+            h.engine.controller._prefill_cores = 10
             self.assertEqual(h.engine.prefill_cores, 10)
             self.assertEqual(h.engine.decode_cores, 10)
             ids = [f"r{i}" for i in range(4)]
@@ -442,6 +444,20 @@ class EngineIntegrationTest(unittest.TestCase):
             snap = h.engine.snapshot()
             self.assertEqual(snap["last_reason"], decision.reason)
             self.assertEqual(snap["prefill_cores"], decision.prefill_cores)
+
+    def test_event_driven_split_parks_and_uses_full_core_decode(self) -> None:
+        # A single request: arrival urgently gives prefill its bucket, then
+        # prefill draining must immediately park prefill at 0 and run decode on
+        # all 20 cores (no waiting for a 20 ms control period, no stale state).
+        with Harness() as h:
+            h.engine.add_request(Request("solo", prompt_tokens=16, max_tokens=4))
+            self.assertTrue(h.wait_until(lambda: h.all_completed(["solo"])))
+            final = h.engine.control_tick(urgent=True)
+            self.assertEqual(final.prefill_cores, 0)
+            self.assertEqual(final.decode_cores, 20)
+            decode_quotas = {l["quota"] for l in h.runner.launches if l["side"] == DECODE}
+            self.assertIn(20, decode_quotas, "decode did not launch under the full-core bucket")
+            self.assertNotIn(2, decode_quotas, "decode launched under the prefill-heavy split")
 
 
 if __name__ == "__main__":

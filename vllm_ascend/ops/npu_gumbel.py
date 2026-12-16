@@ -38,13 +38,19 @@ def npu_gumbel_sample(
     not seed-reproducible; that only matters for deterministic-output tests.
     """
     x = logits.float()
-
-    if apply_temperature and temperature is not None:
-        rows = expanded_idx_mapping
-        if rows is None:
-            rows = torch.arange(x.shape[0], device=x.device)
-        temperature = temperature.to(x.device).float()
-        x = x / temperature[rows].clamp_min(1e-5).unsqueeze(-1)
+    rows = expanded_idx_mapping
+    if rows is None:
+        rows = torch.arange(x.shape[0], device=x.device)
+    greedy: torch.Tensor | None = None
+    if temperature is not None:
+        temps = temperature.to(x.device).float()[rows]
+        greedy = temps <= 0
+        if bool(greedy.all()):
+            # temperature == 0 is vLLM's greedy sentinel: return argmax without
+            # injecting Gumbel noise (otherwise greedy output is random).
+            return logits.float().argmax(dim=-1).to(torch.int64)
+        if apply_temperature:
+            x = x / temps.clamp_min(1e-5).unsqueeze(-1)
 
     if logits_cache is not None:
         cache_rows = kwargs.get("logits_cache_row_mapping")
@@ -58,4 +64,7 @@ def npu_gumbel_sample(
     # Gumbel-max: argmax(logits + G), G = -log(-log(U)).
     u = torch.rand(x.shape, dtype=torch.float32, device=x.device).clamp_min_(1e-20)
     gumbel = -torch.log(-torch.log(u))
-    return (x + gumbel).argmax(dim=-1).to(torch.int64)
+    sampled = (x + gumbel).argmax(dim=-1)
+    if greedy is not None and bool(greedy.any()):
+        sampled = torch.where(greedy, logits.float().argmax(dim=-1), sampled)
+    return sampled.to(torch.int64)

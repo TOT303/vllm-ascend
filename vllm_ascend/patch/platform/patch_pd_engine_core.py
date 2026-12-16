@@ -29,6 +29,7 @@ import time
 from typing import Any
 
 from vllm.logger import logger
+from vllm.utils.watch_dog import get_watch_dog
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
 from vllm.v1.request import RequestStatus
@@ -66,14 +67,40 @@ class _OutputSink:
     def __init__(self) -> None:
         self._q: queue.Queue = queue.Queue()
         self.finished: queue.Queue = queue.Queue()
+        # Generation counter + condition used by the EngineCore thread to sleep
+        # until either a phase produces output or the input thread enqueues a
+        # request/abort/shutdown, instead of polling every 1 ms.
+        self._cond = threading.Condition()
+        self._seq = 0
+
+    def wake(self) -> None:
+        with self._cond:
+            self._seq += 1
+            self._cond.notify_all()
+
+    def seq(self) -> int:
+        with self._cond:
+            return self._seq
+
+    def wait_change(self, seq: int, timeout: float) -> bool:
+        with self._cond:
+            if self._seq != seq:
+                return True
+            self._cond.wait(timeout)
+            return self._seq != seq
 
     def push(self, outputs: Any) -> None:
         if outputs:
             self._q.put(outputs)
+            self.wake()
 
     def note_finished(self, req_ids: Any) -> None:
+        added = False
         for rid in req_ids:
             self.finished.put(rid)
+            added = True
+        if added:
+            self.wake()
 
     def drain(self) -> dict[int, EngineCoreOutputs]:
         merged: dict[int, EngineCoreOutputs] = {}
@@ -119,9 +146,16 @@ class PDEngineCoreProc(_ORIGINAL_ENGINE_CORE_PROC):
     """EngineCoreProc whose inner loop is the concurrent-PD engine."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+        # Create the sink before super(): the input socket thread starts inside
+        # EngineCoreProc.__init__, and its input_queue.put() is wrapped right
+        # after super() returns to wake the engine loop from its event wait.
         self._pd_sink = _OutputSink()
         self._pd_lock = threading.Lock()
+        self._pd_defer_input_wake = False
+        self._pd_pending_arrival = False
+        self._pd_input_seq = self._pd_sink.seq()
+        super().__init__(*args, **kwargs)
+        self._install_input_wake()
         cfg = PDRuntimeConfig.from_vllm_config(self.vllm_config)
         worker = _extract_worker(self.model_executor)
         from vllm_ascend.core.pd.assembly import build_engine
@@ -146,8 +180,51 @@ class PDEngineCoreProc(_ORIGINAL_ENGINE_CORE_PROC):
         )
 
     # -- request routing ---------------------------------------------------
+    def _install_input_wake(self) -> None:
+        """Wake the event-driven engine loop when inputs arrive."""
+        q = self.input_queue
+        if getattr(q, "_pd_wake_installed", False):
+            return
+        original_put = q.put
+        sink = self._pd_sink
+
+        def put(item: Any, *args: Any, **kwargs: Any) -> Any:
+            result = original_put(item, *args, **kwargs)
+            sink.wake()
+            return result
+
+        # queue.Queue.put_nowait() delegates to self.put(), so wrapping the
+        # instance method covers both the input socket thread and signal hooks.
+        q.put = put
+        q._pd_wake_installed = True
+
     def add_request(self, request: Any, request_wave: int = 0) -> None:
-        self.pd_engine.add_request(request, PREFILL)
+        if getattr(self, "_pd_defer_input_wake", False):
+            self.pd_engine.add_request(request, PREFILL, publish=False)
+            self._pd_pending_arrival = True
+        else:
+            self.pd_engine.add_request(request, PREFILL)
+
+    def _process_input_queue(self) -> None:
+        # Snapshot before draining: an input that arrives after this point
+        # increments the sink sequence and wakes the event wait below.
+        self._pd_input_seq = self._pd_sink.seq()
+        self._pd_defer_input_wake = True
+        self._pd_pending_arrival = False
+        try:
+            super()._process_input_queue()
+        finally:
+            self._pd_defer_input_wake = False
+            if self._pd_pending_arrival:
+                self._pd_pending_arrival = False
+                if getattr(self, "pd_engine", None) is not None:
+                    try:
+                        # One controller tick + one prefill wake for the whole
+                        # drained input batch; per-request wakes let the first
+                        # request start alone before its neighbours were added.
+                        self.pd_engine.flush_arrivals()
+                    except Exception:
+                        logger.exception("Concurrent P/D failed to publish drained arrivals")
 
     def abort_requests(self, request_ids: list[str]) -> None:
         for rid in request_ids:
@@ -171,25 +248,28 @@ class PDEngineCoreProc(_ORIGINAL_ENGINE_CORE_PROC):
                 raise RuntimeError(f"PD {core.side} core failed: {err!r}") from err
         self._forget_finished()
         outputs = self._pd_sink.drain()
-        active = (
-            self.scheduler.has_requests()
-            or self.pd_engine._decode.scheduler.has_requests()
-            or len(self.pd_engine.ownership) > 0
-        )
-        self._pd_diag(outputs, active)
+        # Diagnostics only distinguish delivered vs empty; do not re-query both
+        # schedulers on every main-loop iteration (that was the top Python API
+        # hotspot in the profiler report).
+        self._pd_diag(outputs, bool(outputs))
         # model_executed reflects *delivered outputs*, not mere liveness: the PD
         # cores run on their own threads, so the busy loop must yield the GIL
         # whenever it has nothing to hand back, or it spins and starves the cores.
         return outputs, bool(outputs)
 
     def _process_engine_step(self) -> bool:
-        executed = super()._process_engine_step()
-        # The upstream yield only triggers on prefill.has_requests(), which is
-        # empty once requests hand off to decode. Yield whenever the PD engine
-        # still has work but this step delivered nothing, so the core threads run.
-        if not executed and self.has_work():
-            time.sleep(0.001)
-        return executed
+        # Same body as upstream except there is no 1 ms sleep and no per-loop
+        # scheduler.has_requests() check: when work remains but no outputs were
+        # delivered, block on the sink/input condition until a phase produces an
+        # output or a new request/abort/shutdown arrives.
+        get_watch_dog().feed()
+        outputs, model_executed = self.step_fn()
+        for output in outputs.items() if outputs else ():
+            self.output_queue.put_nowait(output)
+        self.post_step(model_executed)
+        if not model_executed and self.has_work():
+            self._pd_sink.wait_change(self._pd_input_seq, 0.05)
+        return model_executed
 
     def _maybe_publish_request_counts(self) -> None:
         """Aggregate both phase schedulers for the DP load balancer.

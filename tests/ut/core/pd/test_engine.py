@@ -101,6 +101,21 @@ class PDEngineCoreTest(unittest.TestCase):
         engine.decode_stats.note_step(batch_tokens=32, step_ms=10.0, device_ms=5.0)
         self.assertGreater(engine._reserve_blocks(), 0)
 
+    def test_deferred_arrivals_publish_once(self) -> None:
+        engine, prefill, _ = self._build()
+        r1, r2 = _Request("r1"), _Request("r2")
+        with mock.patch.object(engine._prefill, "wake") as wake, mock.patch.object(
+            engine, "control_tick"
+        ) as tick:
+            engine.add_request(r1, publish=False)
+            engine.add_request(r2, publish=False)
+            wake.assert_not_called()
+            tick.assert_not_called()
+            engine.flush_arrivals()
+            wake.assert_called_once()
+            tick.assert_called_once_with(urgent=True)
+        self.assertEqual(prefill.added, [r1, r2])
+
 
 if __name__ == "__main__":
     unittest.main()

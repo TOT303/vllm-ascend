@@ -122,6 +122,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+        # Dynamic PD splitting: decode graphs pre-captured per decode-core bucket.
+        # Empty for normal/static-split runs (single graph set in self.graphs).
+        self.pd_bucket_graphs: dict[int, dict[BatchExecutionDescriptor, Any]] = {}
+        self.pd_active_decode_cores: int | None = None
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
 
@@ -150,6 +154,35 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 metadata = getattr(self.model_runner.model_state, "device_metadata", None)
                 if metadata is not None:
                     metadata.finish()
+
+    def set_pd_decode_cores(self, decode_cores: int) -> bool:
+        """Select the pre-captured decode graph set for ``decode_cores``.
+
+        Called on the decode phase thread before replay, so switching the dict
+        reference is serialized with graph dispatch/replay on that thread.
+        Returns True when the bucket is active (or dynamic buckets are unused).
+        """
+        decode_cores = int(decode_cores)
+        if not self.pd_bucket_graphs:
+            return True
+        if self.pd_active_decode_cores == decode_cores:
+            return True
+        graphs = self.pd_bucket_graphs.get(decode_cores)
+        if graphs is None:
+            logger.error(
+                "PD dynamic split: no decode graph captured for decode_cores=%d (have %s)",
+                decode_cores,
+                sorted(self.pd_bucket_graphs),
+            )
+            return False
+        self.graphs = graphs
+        self.pd_active_decode_cores = decode_cores
+        logger.info(
+            "PD dynamic split: decode graph set switched to decode_cores=%d (%d graphs)",
+            decode_cores,
+            len(graphs),
+        )
+        return True
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -235,6 +268,21 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph.update(self.update_stream, resolved_tasks)
         return ret
 
+    def _capture_stream(self, desc: BatchExecutionDescriptor) -> Any:
+        """Return the real NPU current stream for this capture pass.
+
+        vLLM's cached ``current_stream()`` only updates on its patched
+        ``torch.cuda.set_stream``. Ascend's ``torch.npu.stream`` context used by
+        ``graph_capture`` bypasses that patch, so after the first capture the
+        cache still holds the previous graph's stream. Capturing a second PD
+        core-budget bucket on that stale stream would run outside the core-limit
+        scope applied to the new capture stream (Block Num / FIA workspace stay
+        at full cores). Query torch.npu directly instead.
+        """
+        if desc.num_ubatches > 1:
+            return super()._capture_stream(desc)
+        return torch.npu.current_stream()
+
     def capture(
         self,
         model: nn.Module,
@@ -258,20 +306,101 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
-                    model,
-                    model_state,
-                    input_buffers,
-                    intermediate_tensors,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    pcp_manager=pcp_manager,
-                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-                    lora_capture_hook=lora_capture_hook,
-                    progress_bar_desc=progress_bar_desc,
-                    **capture_kwargs,
+                from vllm_ascend.worker.v2.pd_phase import (
+                    apply_core_limit,
+                    capture_decode_core_limit,
+                    dynamic_pd_decode_budgets,
+                    initial_pd_decode_budget,
                 )
+
+                budgets = dynamic_pd_decode_budgets(self.vllm_config)
+                capture_modes = set(self._capture_descs)
+                dynamic_ok = (
+                    len(budgets) > 1
+                    and capture_modes == {CUDAGraphMode.FULL}
+                    and use_updatable_graph(_get_graph_update_backend(attn_groups))
+                )
+                if len(budgets) > 1 and not dynamic_ok:
+                    logger.warning(
+                        "PD dynamic split: falling back to a single graph capture "
+                        "(budgets=%s modes=%s); dynamic decode graph switching disabled",
+                        budgets,
+                        sorted(m.name for m in capture_modes),
+                    )
+                if not dynamic_ok:
+                    return super().capture(
+                        model,
+                        model_state,
+                        input_buffers,
+                        intermediate_tensors,
+                        block_tables,
+                        attn_groups,
+                        kv_cache_config,
+                        pcp_manager=pcp_manager,
+                        use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                        lora_capture_hook=lora_capture_hook,
+                        progress_bar_desc=progress_bar_desc,
+                        **capture_kwargs,
+                    )
+
+                logger.info(
+                    "PD dynamic split: capturing decode graphs for core budgets %s",
+                    budgets,
+                )
+                # Each bucket is captured with its decode core limit applied to
+                # both the capture stream (bakes Block Num + FIA workspace) and
+                # update_stream (FIA host tiling at replay must match the
+                # workspace captured for that bucket).
+                for bucket_idx, decode_cores in enumerate(budgets):
+                    if bucket_idx > 0:
+                        self.graphs.clear()
+                        self._graphs_captured = False
+                    if self.update_stream is not None:
+                        apply_core_limit(self.update_stream, decode_cores)
+                    with capture_decode_core_limit(decode_cores):
+                        logger.info(
+                            "PD dynamic split: capturing decode_cores=%d (%d/%d)",
+                            decode_cores,
+                            bucket_idx + 1,
+                            len(budgets),
+                        )
+                        super().capture(
+                            model,
+                            model_state,
+                            input_buffers,
+                            intermediate_tensors,
+                            block_tables,
+                            attn_groups,
+                            kv_cache_config,
+                            pcp_manager=pcp_manager,
+                            use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                            lora_capture_hook=lora_capture_hook,
+                            progress_bar_desc=f"{progress_bar_desc} [D={decode_cores}]",
+                            **capture_kwargs,
+                        )
+                    if not self.graphs:
+                        raise RuntimeError(
+                            f"PD dynamic split captured no graphs for decode_cores={decode_cores}"
+                        )
+                    self.pd_bucket_graphs[int(decode_cores)] = dict(self.graphs)
+
+                initial = initial_pd_decode_budget(self.vllm_config)
+                if initial not in self.pd_bucket_graphs:
+                    initial = min(
+                        self.pd_bucket_graphs,
+                        key=lambda d: abs(d - (initial if initial is not None else 0)),
+                    )
+                self.graphs = self.pd_bucket_graphs[int(initial)]
+                self._graphs_captured = True
+                self.pd_active_decode_cores = int(initial)
+                if self.update_stream is not None:
+                    apply_core_limit(self.update_stream, int(initial))
+                logger.info(
+                    "PD dynamic split: graph buckets ready %s, initial decode_cores=%d",
+                    sorted(self.pd_bucket_graphs),
+                    self.pd_active_decode_cores,
+                )
+                return None
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

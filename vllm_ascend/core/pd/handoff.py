@@ -76,6 +76,11 @@ class HandoffQueue:
         self._closed = False
         self._pushed = 0
         self._delivered = 0
+        self._wake_callback: Optional[Callable[[], None]] = None
+
+    def set_wake_callback(self, callback: Optional[Callable[[], None]]) -> None:
+        """Install a callback fired after a successful push (decode wakeup)."""
+        self._wake_callback = callback
 
     @property
     def capacity(self) -> int:
@@ -91,6 +96,11 @@ class HandoffQueue:
         with self._lock:
             return len(self._ready), len(self._pending), self._delivered
 
+    @property
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._pending)
+
     def push(self, item: HandoffItem) -> bool:
         with self._lock:
             if self._closed:
@@ -102,7 +112,13 @@ class HandoffQueue:
             else:
                 self._pending.append(item)
             self._pushed += 1
-            return True
+            wake = self._wake_callback
+        if wake is not None:
+            try:
+                wake()
+            except Exception:
+                pass
+        return True
 
     def drain_ready(self) -> List[HandoffItem]:
         """Return everything currently ready, promoting late arrivals first.

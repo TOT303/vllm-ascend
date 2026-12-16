@@ -56,8 +56,32 @@ class SplitControllerTest(unittest.TestCase):
         controller = SplitController(make_cfg())
         for _ in range(10):
             decision = controller.update(PREFILL_IDLE, DECODE_BUSY)
+        # Parked prefill bucket 0 leaves all 20 cores to decode.
+        self.assertEqual(decision.prefill_cores, 0)
+        self.assertEqual(decision.decode_cores, 20)
+
+    def test_urgent_event_jumps_straight_to_full_bucket(self) -> None:
+        cfg = make_cfg(
+            core_buckets=(0, 2, 10, 18),
+            min_prefill_cores=2,
+            min_decode_cores=2,
+            max_core_delta=2,
+            hysteresis_cores=2,
+        )
+        controller = SplitController(cfg)
+        controller._prefill_cores = 0
+        # Parked for decode (0/20): a prefill arrival must get its active floor
+        # in one urgent tick, not creep 0 -> 2 over several 20 ms periods.
+        decision = controller.update(PREFILL_BUSY, DECODE_BUSY, urgent=True)
         self.assertEqual(decision.prefill_cores, 2)
         self.assertEqual(decision.decode_cores, 18)
+        decision = controller.update(PREFILL_BUSY, DECODE_IDLE, urgent=True)
+        self.assertEqual(decision.prefill_cores, 18)
+        self.assertEqual(decision.decode_cores, 2)
+        # Prefill drained: release all cores back to decode immediately.
+        decision = controller.update(PREFILL_IDLE, DECODE_BUSY, urgent=True)
+        self.assertEqual(decision.prefill_cores, 0)
+        self.assertEqual(decision.decode_cores, 20)
 
     def test_split_moves_at_most_one_bucket_per_tick(self) -> None:
         controller = SplitController(make_cfg())

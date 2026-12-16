@@ -257,9 +257,12 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     # Block Num bakes 20->4, replay bitwise identical to eager full-core.
     from contextlib import nullcontext
 
-    from vllm_ascend.worker.v2.pd_phase import core_limit_scope, static_core_split
+    from vllm_ascend.worker.v2.pd_phase import (
+        active_graph_decode_cores,
+        core_limit_scope,
+    )
 
-    _pd_split = static_core_split()
+    _pd_decode_cores = active_graph_decode_cores()
     _pd_cap_stream = torch.npu.current_stream()
     # The PD design captures only the decode full graph here (prefill stays eager
     # under FULL_DECODE_ONLY), so this wrapper firing == decode capture and the D
@@ -269,12 +272,16 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     # the FIA workspace but does NOT bake the kernel Block Num (verified: workspace
     # 153M->85M yet Block Num stayed 20). The graph-mode scope bakes Block Num.
     _pd_scope = (
-        core_limit_scope(_pd_cap_stream, _pd_split[1])
-        if _pd_split is not None
+        core_limit_scope(_pd_cap_stream, _pd_decode_cores)
+        if _pd_decode_cores is not None
         else nullcontext()
     )
-    if _pd_split is not None:
-        logger.info("PD graph-capture diag: split=%s stream=%s", _pd_split, _pd_cap_stream)
+    if _pd_decode_cores is not None:
+        logger.info(
+            "PD graph-capture diag: decode_cores=%s stream=%s",
+            _pd_decode_cores,
+            _pd_cap_stream,
+        )
     try:
         with _pd_scope, torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
             yield

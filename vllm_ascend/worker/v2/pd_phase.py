@@ -36,8 +36,10 @@ attribute on the runner object.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
-from typing import Any, Dict
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import replace
+from typing import Any, Dict, Optional, Tuple
 
 from vllm_ascend.core.pd.config import PDRuntimeConfig
 from vllm_ascend.core.pd.handoff import DECODE, PREFILL
@@ -73,6 +75,84 @@ def static_core_split() -> Any:
     if p > 0 and d > 0:
         return p, d
     return None
+
+
+_CAPTURE_DECODE_LIMIT: ContextVar[Optional[int]] = ContextVar(
+    "pd_capture_decode_limit", default=None
+)
+
+
+@contextmanager
+def capture_decode_core_limit(decode_cores: int):
+    """Override the decode core budget baked into graphs being captured."""
+    token = _CAPTURE_DECODE_LIMIT.set(int(decode_cores))
+    try:
+        yield
+    finally:
+        _CAPTURE_DECODE_LIMIT.reset(token)
+
+
+def active_graph_decode_cores() -> Optional[int]:
+    """Decode core budget for the ACL graph currently being captured.
+
+    Priority: explicit multi-bucket capture override, then the static
+    ``VLLM_ASCEND_PD_CORE_SPLIT`` compatibility path. ``None`` keeps the full
+    device core count.
+    """
+    override = _CAPTURE_DECODE_LIMIT.get()
+    if override is not None:
+        return override
+    split = static_core_split()
+    return split[1] if split is not None else None
+
+
+def _resolved_pd_config(vllm_config: Any = None) -> Optional[PDRuntimeConfig]:
+    """PD runtime config with total_cores/buckets resolved for graph capture."""
+    if vllm_config is not None:
+        cfg = PDRuntimeConfig.from_vllm_config(vllm_config)
+    else:
+        cfg = PDRuntimeConfig.from_env()
+    if not cfg.enabled:
+        return None
+    total = cfg.total_cores
+    if total <= 0:
+        try:
+            from vllm_ascend.core.pd.quota import probe_total_cores
+
+            total = probe_total_cores()
+        except Exception:
+            total = 0
+    if total <= 0:
+        return None
+    return cfg.with_total_cores(total)
+
+
+def dynamic_pd_decode_budgets(vllm_config: Any = None) -> Tuple[int, ...]:
+    """Decode core budgets to pre-capture for dynamic PD splitting.
+
+    Empty when PD is disabled, a static split env is set (single graph captured
+    with that fixed budget), or the device core count is unavailable.
+    """
+    if static_core_split() is not None:
+        return ()
+    cfg = _resolved_pd_config(vllm_config)
+    if cfg is None:
+        return ()
+    total = cfg.total_cores
+    return tuple(sorted({total - p for p in cfg.buckets if total - p > 0}))
+
+
+def initial_pd_decode_budget(vllm_config: Any = None) -> Optional[int]:
+    """Decode budget the pressure controller starts with (nearest total/2)."""
+    cfg = _resolved_pd_config(vllm_config)
+    if cfg is None:
+        return None
+    from vllm_ascend.core.pd.quota import quantize
+
+    buckets = cfg.buckets
+    total = cfg.total_cores
+    prefill = quantize(total / 2.0, buckets)
+    return total - prefill
 
 
 def apply_core_limit(stream: Any, cube_num: int) -> None:

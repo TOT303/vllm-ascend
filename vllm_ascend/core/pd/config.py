@@ -12,7 +12,7 @@ processes that never enable PD concurrency.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional, Sequence
 
 ENV_PREFIX = "VLLM_ASCEND_PD_"
@@ -89,6 +89,10 @@ class PDRuntimeConfig:
     core_buckets: tuple[int, ...] = ()
     prefill_token_budget: int = 4096
     decode_token_budget: int = 256
+    # Short coalescing window before the prefill core launches an idle-to-active
+    # batch. Requests that arrive back-to-back are then scheduled in one forward
+    # instead of serial prefill forwards and intermediate decode graph buckets.
+    prefill_coalesce_ms: float = 1.0
     max_inflight_prefill: int = 2
     prefill_high_watermark_tokens: int = 8192
     decode_slo_ms: float = 50.0
@@ -104,6 +108,19 @@ class PDRuntimeConfig:
     slo_deadband: float = 0.1
     slo_headroom_ratio: float = 0.2
     decode_core_elasticity: float = 0.5
+    # Event-driven predictive controller (VLLM_ASCEND_PD_CONTROLLER=event).
+    # These are initial/fallback values; the controller refines scan/lead/dwell
+    # and the safety margin at runtime from observed step/apply latency and
+    # prediction residuals.
+    event_scan_ms: float = 10.0
+    event_idle_scan_ms: float = 100.0
+    event_tbt_margin: float = 0.15
+    event_recover_margin: float = 0.30
+    event_trigger_lead_ms: float = 40.0
+    event_dwell_ms: float = 100.0
+    event_recovery_dwell_ms: float = 100.0
+    event_cooldown_ms: float = 100.0
+    event_prediction_horizon: int = 2
     graph_memory_reserve_ratio: float = 1.0
     phase_scratch_bytes: int = 16 * 1024 * 1024
 
@@ -112,22 +129,37 @@ class PDRuntimeConfig:
             raise ValueError("PD core floors must be non-negative")
         if self.prefill_token_budget <= 0 or self.decode_token_budget <= 0:
             raise ValueError("PD token budgets must be positive")
+        if self.prefill_coalesce_ms < 0:
+            raise ValueError("prefill_coalesce_ms must be non-negative")
         if self.max_inflight_prefill < 1:
             raise ValueError("max_inflight_prefill must be at least 1")
         if self.handoff_capacity < 1:
             raise ValueError("handoff_capacity must be at least 1")
         if self.control_interval_ms <= 0:
             raise ValueError("control_interval_ms must be positive")
-        if self.controller not in ("pressure", "slo", "predictive"):
+        if self.controller not in ("pressure", "slo", "predictive", "event"):
             raise ValueError(
-                f"unknown PD controller {self.controller!r}; expected 'pressure', 'slo' or 'predictive'"
+                "unknown PD controller "
+                f"{self.controller!r}; expected 'pressure', 'slo', 'predictive' or 'event'"
             )
         if self.prefill_ttft_slo_ms <= 0:
             raise ValueError("prefill_ttft_slo_ms must be positive")
         if not 0.0 <= self.slo_deadband < 1.0:
             raise ValueError("slo_deadband must be in [0, 1)")
-        if not 0.0 <= self.slo_headroom_ratio < 1.0:
+        if self.slo_headroom_ratio < 0 or self.slo_headroom_ratio >= 1.0:
             raise ValueError("slo_headroom_ratio must be in [0, 1)")
+        if self.event_scan_ms <= 0 or self.event_idle_scan_ms <= 0:
+            raise ValueError("event scan intervals must be positive")
+        if not 0.0 <= self.event_tbt_margin < 1.0:
+            raise ValueError("event_tbt_margin must be in [0, 1)")
+        if not 0.0 <= self.event_recover_margin < 1.0:
+            raise ValueError("event_recover_margin must be in [0, 1)")
+        if self.event_trigger_lead_ms <= 0:
+            raise ValueError("event_trigger_lead_ms must be positive")
+        if self.event_dwell_ms <= 0 or self.event_recovery_dwell_ms <= 0 or self.event_cooldown_ms <= 0:
+            raise ValueError("event dwell/cooldown intervals must be positive")
+        if self.event_prediction_horizon < 1:
+            raise ValueError("event_prediction_horizon must be >= 1")
         if not 0.0 < self.decode_core_elasticity <= 1.0:
             raise ValueError("decode_core_elasticity must be in (0, 1]")
         if self.graph_memory_reserve_ratio < 0.0:
@@ -135,9 +167,31 @@ class PDRuntimeConfig:
         if self.phase_scratch_bytes < 0:
             raise ValueError("phase_scratch_bytes must be non-negative")
 
+    def with_total_cores(self, total_cores: int | None = None) -> "PDRuntimeConfig":
+        """Return a copy with ``total_cores`` resolved before deriving buckets.
+
+        ``buckets`` is computed from ``total_cores``; keeping the field at 0 and
+        probing internally in PDEngineCore made the controller see ``(0,)`` even
+        though the engine knew the device had 20 cores.
+        """
+        if self.total_cores > 0:
+            return self
+        if total_cores is None or int(total_cores) <= 0:
+            return self
+        return replace(self, total_cores=int(total_cores))
+
     @property
     def buckets(self) -> tuple[int, ...]:
-        """Split points, always clamped into the legal range."""
+        """Split points, always clamped into the legal range.
+
+        Besides the active split range ``[min_prefill_cores, total -
+        min_decode_cores]`` this includes a parked prefill ``0`` bucket when a
+        prefill floor is configured. With no pending prefill work the parked
+        split gives decode all AI Cores (and uses the full-core decode graph
+        captured for ``decode_cores == total``); the controller only leaves it
+        when prefill work arrives and then returns to it as soon as prefill
+        drains.
+        """
         total = self.total_cores
         if total <= 0:
             return (0,)
@@ -146,11 +200,20 @@ class PDRuntimeConfig:
         if lo > hi:
             lo = hi
         raw = self.core_buckets or (lo, (lo + hi) // 2, hi)
+        if not self.core_buckets:
+            # Add one extra point at 3/4 of the active range (prefill=14 on a
+            # 20-core device -> decode=6), matching the event controller's
+            # desire for a less coarse step between 10 and 18.
+            extra = lo + (3 * (hi - lo)) // 4
+            if lo < extra < hi and extra not in raw:
+                raw = tuple(raw) + (extra,)
         bounded = sorted({min(max(int(b), lo), hi) for b in raw})
         if bounded[0] != lo:
             bounded.insert(0, lo)
         if bounded[-1] != hi:
             bounded.append(hi)
+        if lo > 0 and hi > 0:
+            bounded = [0] + [b for b in bounded if b > 0]
         return tuple(bounded)
 
     @classmethod
@@ -180,6 +243,9 @@ class PDRuntimeConfig:
             ),
             decode_token_budget=_as_int(
                 pick("DECODE_TOKEN_BUDGET", "pd_decode_token_budget"), defaults.decode_token_budget
+            ),
+            prefill_coalesce_ms=_as_float(
+                pick("PREFILL_COALESCE_MS", "pd_prefill_coalesce_ms"), defaults.prefill_coalesce_ms
             ),
             max_inflight_prefill=_as_int(
                 pick("MAX_INFLIGHT_PREFILL", "pd_max_inflight_prefill"), defaults.max_inflight_prefill
@@ -211,6 +277,31 @@ class PDRuntimeConfig:
             ),
             decode_core_elasticity=_as_float(
                 pick("DECODE_CORE_ELASTICITY", "pd_decode_core_elasticity"), defaults.decode_core_elasticity
+            ),
+            event_scan_ms=_as_float(pick("EVENT_SCAN_MS", "pd_event_scan_ms"), defaults.event_scan_ms),
+            event_idle_scan_ms=_as_float(
+                pick("EVENT_IDLE_SCAN_MS", "pd_event_idle_scan_ms"), defaults.event_idle_scan_ms
+            ),
+            event_tbt_margin=_as_float(
+                pick("EVENT_TBT_MARGIN", "pd_event_tbt_margin"), defaults.event_tbt_margin
+            ),
+            event_recover_margin=_as_float(
+                pick("EVENT_RECOVER_MARGIN", "pd_event_recover_margin"), defaults.event_recover_margin
+            ),
+            event_trigger_lead_ms=_as_float(
+                pick("EVENT_TRIGGER_LEAD_MS", "pd_event_trigger_lead_ms"), defaults.event_trigger_lead_ms
+            ),
+            event_dwell_ms=_as_float(pick("EVENT_DWELL_MS", "pd_event_dwell_ms"), defaults.event_dwell_ms),
+            event_recovery_dwell_ms=_as_float(
+                pick("EVENT_RECOVERY_DWELL_MS", "pd_event_recovery_dwell_ms"),
+                defaults.event_recovery_dwell_ms,
+            ),
+            event_cooldown_ms=_as_float(
+                pick("EVENT_COOLDOWN_MS", "pd_event_cooldown_ms"), defaults.event_cooldown_ms
+            ),
+            event_prediction_horizon=_as_int(
+                pick("EVENT_PREDICTION_HORIZON", "pd_event_prediction_horizon"),
+                defaults.event_prediction_horizon,
             ),
             graph_memory_reserve_ratio=_as_float(
                 pick("GRAPH_MEMORY_RESERVE_RATIO", "pd_graph_memory_reserve_ratio"),

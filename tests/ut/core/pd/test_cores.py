@@ -91,7 +91,10 @@ class _FakeRunner:
 
 
 def make_cfg(**overrides) -> PDRuntimeConfig:
-    defaults = dict(enabled=True, total_cores=20, max_inflight_prefill=1)
+    # Keep synthetic tick tests immediate; coalesce has its own tests below.
+    defaults = dict(
+        enabled=True, total_cores=20, max_inflight_prefill=1, prefill_coalesce_ms=0.0
+    )
     defaults.update(overrides)
     return PDRuntimeConfig(**defaults)
 
@@ -158,6 +161,48 @@ class PrefillCoreTest(unittest.TestCase):
         handoff.drain_ready()
         core.tick()
         self.assertEqual([i.req_id for i in handoff.drain_ready()], ["r1"])
+
+    def test_idle_prefill_coalesces_before_first_forward(self) -> None:
+        cfg = make_cfg(prefill_coalesce_ms=5.0)
+        core, _, runner, _, _ = self._build(cfg=cfg)
+        self.assertFalse(core.tick())
+        self.assertEqual(runner.calls, [])
+        self.assertGreater(core._idle_timeout(), 0.0)
+        time.sleep(0.006)
+        self.assertTrue(core.tick())
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_batched_prefill_hands_off_all_requests_in_one_output(self) -> None:
+        cfg = make_cfg()
+        scheduler = _FakeScheduler(batches=[_Batch()], finished=("r1", "r2"))
+        runner = _FakeRunner()
+        handoff = HandoffQueue(cfg.handoff_capacity)
+        ownership = OwnershipMap()
+        ownership.claim("r1", PREFILL)
+        ownership.claim("r2", PREFILL)
+        core = cores.PrefillCore(
+            cfg=cfg,
+            scheduler=scheduler,
+            runner=runner,
+            stats=PhaseStats(PREFILL),
+            handoff=handoff,
+            ownership=ownership,
+            quota_provider=lambda: 8,
+            stop_event=threading.Event(),
+        )
+        self.assertTrue(core.tick())
+        runner.handles[0].output = _Output(
+            finished=("r1", "r2"),
+            first_tokens={"r1": 11, "r2": 22},
+            prompt_tokens={"r1": 16, "r2": 16},
+            blocks={"r1": (1,), "r2": (2,)},
+        )
+        core.tick()
+        items = handoff.drain_ready()
+        self.assertEqual([item.req_id for item in items], ["r1", "r2"])
+        self.assertEqual([item.first_token_id for item in items], [11, 22])
+        self.assertEqual(ownership.owner("r1"), DECODE)
+        self.assertEqual(ownership.owner("r2"), DECODE)
 
 
 class DecodeCoreTest(unittest.TestCase):
