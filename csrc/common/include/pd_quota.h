@@ -23,6 +23,17 @@
  * A value of 0 means "no budget set" and disables clamping, which keeps the
  * behaviour identical for every process that never touches this header.
  *
+ * ### Contract for tiling functions that use the clamp
+ *
+ * Clamp FIRST, then derive the work partitioning (rows per block, tiles per
+ * core, ...) from the clamped value -- never from the unclamped core count.
+ * Kernels typically give block i a fixed slice sized by the tiling data; if the
+ * slice is computed for 40 blocks but only 2 are launched, every slice beyond
+ * block 1 is silently never computed. Also note that CANN caches tiling output
+ * per (op, shape, attrs) inside a process: a quota change only takes effect for
+ * shapes tiled after the change, so runtime re-splitting must either use new
+ * shapes, recapture graphs, or otherwise invalidate the cached tiling.
+ *
  * ### Why the state is declared, never defined, here
  *
  * This header is compiled into two different shared objects: the pybind module
@@ -49,6 +60,10 @@
 #include <algorithm>
 #include <cstdint>
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 // Both DSOs are built with -fvisibility=hidden (pybind11_add_module and the op
 // host libraries both set it), so the definition has to opt back in explicitly
 // or the other DSO ends up with an unresolvable reference.
@@ -73,7 +88,33 @@ void PD_QUOTA_EXPORT ClearPdCoreQuota();
 
 // Clamp a block dim to the current thread budget. Never returns 0, because a
 // zero block dim would make the launch invalid instead of merely slower.
-uint32_t PD_QUOTA_EXPORT ClampBlockDimByQuota(uint32_t blockDim);
+// C-ABI entry point owned by vllm_ascend_C (see pd_quota.cpp).
+extern "C" PD_QUOTA_EXPORT uint32_t vllm_ascend_pd_clamp_block_dim(uint32_t blockDim);
+
+// Resolve the budget lazily through the global symbol scope. An ordinary extern
+// reference would make every op host DSO carry an undefined symbol, and the
+// standalone `opc` tool -- which loads those DSOs while building an operator,
+// with vllm_ascend_C absent -- then fails with
+//     liboptiling.so: undefined symbol ... ClampBlockDimByQuota
+// which aborts tiling-struct registration and therefore the whole op build.
+// Looking the symbol up on first use keeps the single-definition invariant at
+// runtime and degrades to "no budget" where no budget is ever set.
+inline uint32_t ClampBlockDimByQuota(uint32_t blockDim)
+{
+#if defined(_WIN32)
+    return vllm_ascend_pd_clamp_block_dim(blockDim);
+#else
+    using ClampFn = uint32_t (*)(uint32_t);
+    static ClampFn fn = nullptr;
+    if (fn == nullptr) {
+        fn = reinterpret_cast<ClampFn>(dlsym(RTLD_DEFAULT, "vllm_ascend_pd_clamp_block_dim"));
+        if (fn == nullptr) {
+            return blockDim;
+        }
+    }
+    return fn(blockDim);
+#endif
+}
 
 } // namespace pd
 } // namespace vllm_ascend

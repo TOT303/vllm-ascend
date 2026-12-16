@@ -79,7 +79,7 @@ def build_engine(
     vllm_config = vllm_config or getattr(worker, "vllm_config", None)
     cfg = cfg or PDRuntimeConfig.from_vllm_config(vllm_config)
     if not cfg.enabled:
-        raise ValueError("concurrent PD is disabled; run with VLLM_ASCEND_PD_ENABLED=1")
+        raise ValueError("concurrent PD is disabled; run with VLLM_ASCEND_PD_ENABLE=1")
 
     if not isinstance(prefill_scheduler, PDPhaseScheduler):
         raise TypeError(

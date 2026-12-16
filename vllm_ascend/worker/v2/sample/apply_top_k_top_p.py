@@ -20,6 +20,16 @@ def _apply_top_k_top_p_npu(  # type: ignore[misc]
     # When provided, ``p`` must have the same dtype as ``logits``.
     if k is None and p is None:
         return logits
+    if p is not None:
+        # aclnnApplyTopKTopP faults with "vector core exception" whenever top-p
+        # is combined with a large k: at vocab 151936, k=1024 runs while
+        # k=120000 faults, and vLLM fills k with vocab_size for rows that only
+        # specify top-p. Standalone repro at 1x16 rules out shapes and scale,
+        # and the pinned torch_npu 2.13.0.post1 does not change it, so route
+        # every top-p request through the reference filter instead.
+        return _apply_top_k_top_p_pytorch(
+            logits, k, p, has_topp_only_rows=has_topp_only_rows
+        )
     return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
 
 

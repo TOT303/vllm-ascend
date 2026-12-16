@@ -246,8 +246,37 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     # without adding another upstream monkey patch.
     enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
+    # PD static spatial split (VLLM_ASCEND_PD_CORE_SPLIT='P,D'): bake the decode
+    # core budget into the FULL_DECODE_ONLY ACL graph. The limit MUST be set on
+    # the capture stream *before* torch.npu.graph runs the forward, so FIA's
+    # _npu_fused_infer_attention_score_get_max_workspace sizes the workspace for
+    # the limited cores. Otherwise the workspace is allocated for the full core
+    # count while the captured kernel tiling uses the limited count -> replay
+    # reads a mismatched layout and emits garbage tokens (the earlier 19/32).
+    # Micro-benchmark verified: limit set pre-capture => workspace 153M->44M,
+    # Block Num bakes 20->4, replay bitwise identical to eager full-core.
+    from contextlib import nullcontext
+
+    from vllm_ascend.worker.v2.pd_phase import core_limit_scope, static_core_split
+
+    _pd_split = static_core_split()
+    _pd_cap_stream = torch.npu.current_stream()
+    # The PD design captures only the decode full graph here (prefill stays eager
+    # under FULL_DECODE_ONLY), so this wrapper firing == decode capture and the D
+    # budget is the partition to bake. Use the dedicated graph-mode core-limit
+    # scope (npugraph_ex.scope.limit_core_num) rather than a bare set_stream_limit:
+    # the model runs with enable_npugraph_ex, where the eager stream limit sizes
+    # the FIA workspace but does NOT bake the kernel Block Num (verified: workspace
+    # 153M->85M yet Block Num stayed 20). The graph-mode scope bakes Block Num.
+    _pd_scope = (
+        core_limit_scope(_pd_cap_stream, _pd_split[1])
+        if _pd_split is not None
+        else nullcontext()
+    )
+    if _pd_split is not None:
+        logger.info("PD graph-capture diag: split=%s stream=%s", _pd_split, _pd_cap_stream)
     try:
-        with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
+        with _pd_scope, torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
             yield
         if enable_super_kernel and graph is not None:
             graph.super_kernel_optimize(

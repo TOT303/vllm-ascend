@@ -909,6 +909,34 @@ class NPUModelRunner(GPUModelRunner):
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
+        #
+        # PD static spatial split (VLLM_ASCEND_PD_CORE_SPLIT='P,D'): the decode
+        # graph's attention runs as an *updatable* graph task. Every replay
+        # re-runs its host tiling on ``update_stream`` (graph_task_update_begin ->
+        # operation()), so FIA's Block Num is derived from the UPDATE stream's
+        # core limit, not from the capture stream's. Verified on 910B3: with the
+        # split applied only to the capture stream, MatMul (statically captured)
+        # followed the limit (20->4) while FIA stayed at 20; limiting
+        # update_stream too brings FIA down as well. This matches the official
+        # TorchAir Stream-level core-limit design, where the tiling refresh of a
+        # captured task is governed by the stream it is refreshed on.
+        from vllm_ascend.worker.v2.pd_phase import static_core_split
+
+        _pd_split = static_core_split()
+        _us = getattr(self, "update_stream", None)
+        if _pd_split is not None and _us is not None:
+            _lim = torch.npu.get_device_limit(torch.npu.current_device())
+            _ct = int(_lim["cube_core_num"])
+            _vt = int(_lim["vector_core_num"])
+            _cn = min(_pd_split[1], _ct)
+            torch.npu.set_stream_limit(
+                _us, cube_num=_cn, vector_num=max(1, _vt * _cn // _ct)
+            )
+            logger.info(
+                "PD decode update_stream limited: cube=%d vec=%d -> %s",
+                _cn, max(1, _vt * _cn // _ct), torch.npu.get_stream_limit(_us),
+            )
+
         with torch_cuda_wrapper(), communicator_switch():
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:

@@ -14,6 +14,7 @@ cannot stretch a 5 ms decode tick.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Any, Callable, List, Optional, Protocol, Sequence, runtime_checkable
@@ -29,6 +30,22 @@ from vllm_ascend.core.pd.handoff import (
 )
 from vllm_ascend.core.pd.quota import quota_scope
 from vllm_ascend.core.pd.stats import PhaseStats
+
+# Opt-in execution trace (VLLM_ASCEND_PD_TRACE=1): one line per enqueue/harvest
+# with the side, its AI Core quota and a monotonic timestamp, so concurrent P/D
+# overlap and the per-side split can be read straight from the log.
+_TRACE = os.environ.get("VLLM_ASCEND_PD_TRACE", "0") == "1"
+
+
+def _trace(side: str, event: str, quota: int, tokens: int) -> None:
+    if not _TRACE:
+        return
+    try:
+        from vllm.logger import logger
+
+        logger.info("PD trace %s %s quota=%d tokens=%d t=%.4f", side, event, quota, tokens, time.monotonic())
+    except Exception:
+        pass
 
 
 @runtime_checkable
@@ -123,6 +140,14 @@ class _CoreBase:
         except BaseException as exc:  # surfaced through ``last_error``
             self._last_error = exc
             self._stop.set()
+            # A silent core death looks like a hang to the engine loop; make the
+            # failure visible in the log as well as through ``last_error``.
+            try:
+                from vllm.logger import logger
+
+                logger.error("PD %s core crashed: %r", self.side, exc, exc_info=exc)
+            except Exception:
+                pass
 
     # -- one iteration -----------------------------------------------------
     def tick(self) -> bool:
@@ -132,6 +157,8 @@ class _CoreBase:
         with quota_scope(quota):
             self.harvest()
             enqueued = self._maybe_enqueue()
+        if enqueued is not None:
+            _trace(self.side, "enqueue", quota, _batch_tokens(enqueued))
         elapsed_ms = (time.monotonic() - started) * 1000.0
         self.stats.set_queue_tokens(self.scheduler.queue_tokens())
         self.stats.set_inflight(len(self._inflight))
@@ -157,6 +184,7 @@ class _CoreBase:
                 device_ms = 0.0
             self._device_ms_last = max(self._device_ms_last, device_ms)
             self._on_output(output)
+            _trace(self.side, "harvest", self._quota_provider(), 0)
 
     def _maybe_enqueue(self) -> Optional[Any]:
         raise NotImplementedError
@@ -229,7 +257,11 @@ class PrefillCore(_CoreBase):
     def _maybe_enqueue(self) -> Optional[Any]:
         # Publish whatever could not fit into the handoff last time.
         self._flush_backlog()
-        if len(self._inflight) >= max(self.cfg.max_inflight_prefill, 1):
+        # One prefill batch in flight: num_computed_tokens only advances when the
+        # previous chunk is folded back in process_outputs, and the scheduler
+        # pairs outputs through a single ``_last_scheduler_output`` slot. A second
+        # chunk enqueued before that would recompute the same positions.
+        if self._inflight:
             return None
         if not self.scheduler.has_work():
             return None
@@ -320,6 +352,13 @@ class DecodeCore(_CoreBase):
 
     def _maybe_enqueue(self) -> Optional[Any]:
         self._admit_handoff()
+        # Exactly one decode batch in flight. The scheduler folds a batch's
+        # result back (advancing num_computed_tokens) only in process_outputs;
+        # enqueuing a second batch before that would re-schedule the same request
+        # at the same position -> duplicated tokens, and the single
+        # ``_last_scheduler_output`` slot cannot pair two outputs anyway.
+        if self._inflight:
+            return None
         if not self.scheduler.has_work():
             return None
         batch = self.scheduler.schedule()

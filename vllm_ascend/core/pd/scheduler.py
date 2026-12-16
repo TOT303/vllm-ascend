@@ -84,15 +84,22 @@ class PDPhaseScheduler(Scheduler):
         return output
 
     def has_work(self) -> bool:
-        return bool(self.waiting) or bool(self.running)
+        # Must count *every* scheduling queue, not just ``waiting``/``running``:
+        # an adopted handoff already holds KV blocks, so vLLM routes it into
+        # ``kv_holding_waiting``. Checking only ``waiting`` made the decode core
+        # believe it was idle and never call schedule() for handed-off requests.
+        return self.get_num_unfinished_requests() > 0
 
     def queue_tokens(self) -> int:
         """Remaining prompt tokens plus one step per running request."""
+        num_running, num_waiting = self.get_request_counts()
+        if self.phase == DECODE:
+            # Each live request (running or queued, incl. kv-holding) needs a step.
+            return num_running + num_waiting
         pending = 0
-        for request in list(self.waiting):
+        for request in list(self.requests.values()):
             remaining = getattr(request, "num_prompt_tokens", 0) - getattr(request, "num_computed_tokens", 0)
             pending += max(int(remaining), 0)
-        pending += len(self.running) if self.phase == DECODE else 0
         return pending
 
     def process_outputs(self, model_output: Any) -> Sequence[str]:
@@ -249,8 +256,25 @@ class DecodeScheduler(PDPhaseScheduler):
         # The prompt is already computed and its blocks already live in the
         # shared manager, so decode starts where prefill stopped.
         request.num_computed_tokens = item.num_prompt_tokens
-        if item.first_token_id is not None:
+        # Prefill's ``_detach`` flipped this shared object to PREEMPTED to mark
+        # "no longer owned by prefill". That status must not leak into decode:
+        # vLLM routes a PREEMPTED request into ``deferred_waiting`` (a blocked
+        # queue) instead of ``waiting``, so it would never be scheduled. This is a
+        # fresh adoption, not a preemption resume -> present it as WAITING.
+        request.status = RequestStatus.WAITING
+        # Prefill's ``update_from_output`` already appended the sampled first
+        # token to this same request object; appending ``first_token_id`` again
+        # would duplicate it. Only fill it in if it is somehow missing.
+        out_before = len(request.output_token_ids)
+        computed_before = request.num_computed_tokens
+        if item.first_token_id is not None and not request.output_token_ids:
             request.append_output_token_ids([item.first_token_id])
+        logger.debug(
+            "PD admit_handoff %s: item_prompt=%s first_tok=%s req_prompt=%s computed_before=%s out_before=%s out_after=%s",
+            item.req_id, item.num_prompt_tokens, item.first_token_id,
+            getattr(request, "num_prompt_tokens", None), computed_before,
+            out_before, len(request.output_token_ids),
+        )
         self.add_request(request)
 
     def _take_finished_prefills(self) -> List[str]:  # pragma: no cover - decode side only

@@ -45,7 +45,7 @@ void ClearPdCoreQuota()
     g_pd_core_quota = 0;
 }
 
-uint32_t ClampBlockDimByQuota(uint32_t blockDim)
+extern "C" uint32_t vllm_ascend_pd_clamp_block_dim(uint32_t blockDim)
 {
     const int32_t quota = GetPdCoreQuota();
     if (quota <= 0) {

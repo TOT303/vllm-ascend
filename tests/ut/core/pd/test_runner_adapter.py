@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Adapter-level tests: the two bugs that only show up under concurrency."""
+"""Adapter-level tests: concurrent phase state isolation."""
 
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ class _AsyncOutput:
         return {"sampled": True}
 
 
-class SwitchLockScopeTest(unittest.TestCase):
-    """The switch must cover the whole host-side call, not just the swap."""
+class PhaseIsolationTest(unittest.TestCase):
+    """Each phase sees only its own bundle, from any thread, without a lock."""
 
     def test_phases_never_observe_each_other_buffers(self) -> None:
         runner = _RunnerState()
@@ -53,14 +53,14 @@ class SwitchLockScopeTest(unittest.TestCase):
             },
         )
         log = []
-        barrier = threading.Barrier(2)
+        entered = threading.Barrier(2)
 
         def worker(phase: str) -> None:
-            barrier.wait()
             with switcher.activate(phase):
-                # This is the window a second core used to be able to steal.
                 log.append((phase, "enter", runner.req_states))
-                time.sleep(0.05)
+                # Both threads must be able to sit inside the activated block
+                # at the same time (a lock would deadlock here).
+                entered.wait(timeout=5.0)
                 log.append((phase, "exit", runner.req_states))
 
         threads = [threading.Thread(target=worker, args=(side,)) for side in (PREFILL, DECODE)]
@@ -70,11 +70,30 @@ class SwitchLockScopeTest(unittest.TestCase):
             thread.join()
 
         self.assertEqual(len(log), 4)
-        # A phase only ever sees its own buffers, and the two blocks never
-        # interleave (first two entries are one phase's enter+exit).
         for phase, _, value in log:
             self.assertEqual(value, phase)
-        self.assertEqual(log[0][0], log[1][0])
+        self.assertEqual(runner.req_states, "base")
+
+    def test_writes_inside_phase_stay_in_the_bundle(self) -> None:
+        runner = _RunnerState()
+        switcher = PhaseSwitcher(
+            runner,
+            {
+                PREFILL: PhaseBundle(phase=PREFILL, attributes={"req_states": "prefill"}),
+                DECODE: PhaseBundle(phase=DECODE, attributes={"req_states": "decode"}),
+            },
+        )
+        with switcher.activate(DECODE):
+            runner.req_states = "decode-step"
+            self.assertEqual(runner.req_states, "decode-step")
+            with switcher.activate(PREFILL):
+                self.assertEqual(runner.req_states, "prefill")
+                runner.req_states = "prefill-step"
+            self.assertEqual(runner.req_states, "decode-step")
+        # Outside any activation the runner's own attribute is untouched.
+        self.assertEqual(runner.req_states, "base")
+        with switcher.activate(DECODE):
+            self.assertEqual(runner.req_states, "decode-step")
 
     def test_nested_activation_is_reentrant(self) -> None:
         runner = _RunnerState()
@@ -93,77 +112,33 @@ class SwitchLockScopeTest(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError):
             with switcher.activate(DECODE):
+                self.assertEqual(runner.scratch, 7)
                 raise RuntimeError("forward failed")
         self.assertEqual(runner.req_states, "base")
         self.assertFalse(hasattr(runner, "scratch"))
 
-
-class MirrorTest(unittest.TestCase):
-    """Objects that cached a runner attribute must follow a reassignment."""
-
-    class _Owner:
-        def __init__(self, stream) -> None:
-            self.update_stream = stream
-
-    def _bundle(self, manager) -> PhaseBundle:
-        return PhaseBundle(
-            phase=PREFILL,
-            attributes={"update_stream": "phase-stream"},
-            mirror_owners=(lambda runner: manager,),
-            mirrored_attributes=("update_stream",),
-        )
-
-    def test_cached_alias_follows_the_bundle(self) -> None:
+    def test_inactive_thread_uses_runner_attributes(self) -> None:
         runner = _RunnerState()
-        runner.update_stream = "shared"
-        manager = self._Owner("shared")  # captured at construction, like the real one
-        bundle = self._bundle(manager)
-
-        previous = bundle.install(runner)
-        self.assertEqual(runner.update_stream, "phase-stream")
-        self.assertEqual(manager.update_stream, "phase-stream")
-
-        bundle.restore(runner, previous)
-        self.assertEqual(runner.update_stream, "shared")
-        self.assertEqual(manager.update_stream, "shared")
-
-    def test_unresolvable_owner_is_skipped(self) -> None:
-        runner = _RunnerState()
-        runner.update_stream = "shared"
-
-        def boom(_runner):
-            raise AttributeError("graph manager not created yet")
-
-        bundle = PhaseBundle(
-            phase=PREFILL,
-            attributes={"update_stream": "phase-stream"},
-            mirror_owners=(boom,),
-            mirrored_attributes=("update_stream",),
+        runner.input_buffers = "original"
+        switcher = PhaseSwitcher(
+            runner, {PREFILL: PhaseBundle(phase=PREFILL, attributes={"input_buffers": "prefill"})}
         )
-        previous = bundle.install(runner)
-        self.assertEqual(runner.update_stream, "phase-stream")
-        bundle.restore(runner, previous)
-        self.assertEqual(runner.update_stream, "shared")
+        seen = []
+        ready = threading.Event()
 
-    def test_owner_without_the_attribute_gains_it(self) -> None:
-        runner = _RunnerState()
-        runner.update_stream = "shared"
+        def held() -> None:
+            with switcher.activate(PREFILL):
+                ready.set()
+                time.sleep(0.05)
 
-        class Bare:
-            pass
-
-        bare = Bare()
-        bundle = PhaseBundle(
-            phase=DECODE,
-            attributes={"update_stream": "decode-stream"},
-            mirror_owners=(lambda _runner: bare,),
-            mirrored_attributes=("update_stream",),
-        )
-        previous = bundle.install(runner)
-        self.assertEqual(bare.update_stream, "decode-stream")
-        bundle.restore(runner, previous)
-        # Nothing to restore: the attribute did not exist before.
-        self.assertFalse(hasattr(bare, "update_stream"))
+        thread = threading.Thread(target=held)
+        thread.start()
+        ready.wait(timeout=5.0)
+        # No activation on this thread: the plain runner attribute is visible.
+        seen.append(runner.input_buffers)
+        thread.join()
+        self.assertEqual(seen, ["original"])
+        self.assertEqual(runner.input_buffers, "original")
 
 
 class HandleTest(unittest.TestCase):

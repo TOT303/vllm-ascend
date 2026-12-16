@@ -44,6 +44,30 @@ def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0,
     vllm_config = kwargs.get("vllm_config")
     init_ascend_config(vllm_config)
 
+    # Concurrent in-process P/D: when enabled, take over the engine core so the
+    # two phase cores run inside the normal busy loop. Installed before the
+    # original run_engine_core constructs the EngineCoreProc.
+    from vllm_ascend.patch.platform.patch_pd_engine_core import apply_pd_engine_core_patch
+
+    pd_enabled = apply_pd_engine_core_patch(vllm_config)
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if pd_enabled and parallel is not None and getattr(parallel, "data_parallel_size", 1) > 1:
+        # Dense DP ranks are independent single-card engines. The front-end
+        # picks MultiprocExecutor when world_size_across_dp > 1, which spawns
+        # a separate worker process; the concurrent-PD engine needs the worker
+        # in-process (thread-local phase state, phase runner on the worker's
+        # model_runner). Force UniProcExecutor for each independent DP rank.
+        from vllm.v1.executor.abstract import UniProcExecutor
+
+        kwargs["executor_class"] = UniProcExecutor
+        parallel.distributed_executor_backend = "uni"
+        from vllm.logger import logger
+
+        logger.info(
+            "Concurrent P/D: dense DP rank %s forced to UniProcExecutor",
+            dp_rank,
+        )
+
     if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         from vllm_ascend.patch.platform.patch_engine_core_sentinel import AscendEngineCoreSentinel
 

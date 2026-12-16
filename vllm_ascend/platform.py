@@ -2358,8 +2358,14 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
 
 
 def _validate_fa3_backend(key, _attn_selector_config):
+    import os
+
+    # Experimental bypass: allow the CATLASS flash-attn-npu (non-ATB) FA3 backend
+    # for ordinary inference, not only RL training-inference consistency. Used to
+    # test a core-controllable attention path on 910B. Keeps package/key checks.
+    force_fa3 = os.environ.get("VLLM_ASCEND_FORCE_FA3", "0").strip().lower() in ("1", "true")
     rl_config = get_ascend_config().rl_config
-    if not (rl_config.enabled and rl_config.enable_training_consistency):
+    if not force_fa3 and not (rl_config.enabled and rl_config.enable_training_consistency):
         logger.info(
             "FA3 will not be enabled when rl_config.enable_training_consistency is false. "
             "Note that Ascend NPU will use its registered plugin backend instead."
@@ -2367,12 +2373,13 @@ def _validate_fa3_backend(key, _attn_selector_config):
         return False
     if key != (False, False):
         raise ValueError("FA3 backend does not support MLA and SFA.")
-    if util.find_spec("flash_attn_npu_v3") is None:
+    fa3_module = "flash_attn_npu_v3" if util.find_spec("flash_attn_npu_v3") is not None else "flash_attn_npu_3"
+    if util.find_spec(fa3_module) is None:
         raise ValueError(
             "flash_attn_npu_v3 is not installed but FA3 backend is requested. "
             "Please install flash_attn_npu_v3 to enable FA3."
         )
-    mod = import_module("flash_attn_npu_v3")
+    mod = import_module(fa3_module)
     if not hasattr(mod, "flash_attn_with_kvcache"):
         raise ValueError(
             "flash_attn_npu_v3 is installed but does not provide "

@@ -73,6 +73,7 @@ to lose.
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -282,14 +283,36 @@ def register_triton_kernels() -> None:
     # install its kernel overrides.
     from vllm.triton_utils.dispatcher import register_kernels
 
-    overrides = TRITON_KERNEL_OVERRIDES
-    if not vllm_version_is("0.34.0"):
-        # The main sampler's public wrapper otherwise selects a GPU-only
-        # Triton path or a generic fallback before it reaches the NPU override.
-        overrides = {
-            **overrides,
-            "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p": apply_top_k_top_p,
-        }
+    # The sampler wrapper binds the GPU-only Triton implementation at import
+    # time, so overriding topk_topp_triton alone never takes effect: the profile
+    # run then faults inside _categorical_prepare_mass_kernel with "The UB
+    # address accessed by the VEC instruction is not aligned" on 910B. Register
+    # the wrapper-level override on every version we run on, not only on the
+    # ones where native NPU routing is already in place.
+    overrides = {
+        **TRITON_KERNEL_OVERRIDES,
+        "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p": apply_top_k_top_p,
+    }
+    if os.environ.get("VLLM_ASCEND_DISABLE_NPU_SAMPLE"):
+        # Escape hatch: both the NPU port and vanilla vLLM's Triton
+        # _gumbel_sample_kernel fault with "The UB address accessed by the VEC
+        # instruction is not aligned" on 910B, and the sampler runs during the
+        # profile pass, so nothing starts. Swap in a torch-only Gumbel-max.
+        from vllm_ascend.ops.npu_gumbel import npu_gumbel_sample
+
+        overrides.pop("vllm.v1.worker.gpu.sample.gumbel.gumbel_sample", None)
+        try:
+            import vllm.v1.worker.gpu.sample.gumbel as _gumbel_mod
+
+            _gumbel_mod.gumbel_sample = npu_gumbel_sample
+        except ImportError:
+            pass
+        try:
+            import vllm.v1.worker.gpu.sample.sampler as _sampler_mod
+
+            _sampler_mod.gumbel_sample = npu_gumbel_sample
+        except ImportError:
+            pass
     register_kernels(overrides)
     logger.info(
         "Registered %d NPU Triton kernel overrides",

@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -88,8 +89,12 @@ class PDEngineCoreTest(unittest.TestCase):
         self.assertIn("handoff_ready", snapshot)
 
     def test_zero_cores_without_probe_is_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            PDEngineCore(make_cfg(total_cores=0), _Scheduler(), _Scheduler(), _Runner(), total_cores=0)
+        # The device probe succeeds on real hardware, so pin it to "unknown"
+        # here: the engine must refuse instead of inheriting the probe result.
+        engine_mod = sys.modules["vllm_ascend.core.pd.engine"]
+        with mock.patch.object(engine_mod, "probe_total_cores", return_value=0):
+            with self.assertRaises(ValueError):
+                PDEngineCore(make_cfg(total_cores=0), _Scheduler(), _Scheduler(), _Runner(), total_cores=0)
 
     def test_reserve_blocks_tracks_decode(self) -> None:
         engine, _, _ = self._build()

@@ -223,7 +223,10 @@ def probe_total_cores(default: int = 0) -> int:
         props = torch.npu.get_device_properties(torch.npu.current_device())
     except Exception:
         return default
-    for attr in ("num_ai_core", "ai_core_num", "aicore_num"):
+    # Ascend exposes the AI Core count as cube_core_num; the names below are
+    # kept for older torch_npu builds. vector_core_num (AIV) is not the
+    # launch dimension, so it is only a last resort.
+    for attr in ("cube_core_num", "num_ai_core", "ai_core_num", "aicore_num", "vector_core_num"):
         value = getattr(props, attr, None)
         if value:
             return int(value)

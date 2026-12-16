@@ -654,7 +654,18 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
                 )
         self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
-        self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
+        # PD static split shrinks the decode FIA workspace with the core budget.
+        # The captured workspace is then sized for the *capture-time* sequence
+        # lengths; a replay at a longer context re-tiles with a bigger need and
+        # overruns it (verified: garbage from token 19 onward with a 10-core
+        # workspace). Reserve the max workspace whenever the PD split is active so
+        # every replay length fits.
+        import os as _os
+
+        _pd_split_on = bool(_os.environ.get("VLLM_ASCEND_PD_CORE_SPLIT", "").strip())
+        self._use_max_workspace_for_fia_graph = (
+            self._use_layer_aware_fia_graph_replay or _pd_split_on
+        )
         self.sinks = sinks
         self.layerIndex = 0
         # Some mixed-attention models cannot rely on the iteration order of
@@ -796,6 +807,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
             ),
             use_max_workspace,
         )
+        import os as _os
+        if _os.environ.get("VLLM_ASCEND_PD_TRACE", "0") == "1":
+            from vllm.logger import logger as _lg
+            _lg.info(
+                "PD fia ws diag: stream_limit=%s ws_numel=%d use_max=%s qshape=%s",
+                torch.npu.get_stream_limit(torch.npu.current_stream()),
+                workspace.numel(), use_max_workspace, tuple(query.shape),
+            )
         register_task(
             torch_npu.npu_fused_infer_attention_score.out,
             {

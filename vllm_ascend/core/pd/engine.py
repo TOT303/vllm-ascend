@@ -17,6 +17,7 @@ batch composition, back-pressure, core count — is independent.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from typing import Any, Dict, Optional
@@ -194,6 +195,11 @@ class PDEngineCore:
         decision = self.controller.update(self.prefill_stats.snapshot(), self.decode_stats.snapshot())
         self._last_decision = decision
         self._apply_split(decision.prefill_cores)
+        if os.environ.get("VLLM_ASCEND_PD_TRACE", "0") == "1":
+            logger.info(
+                "PD trace split prefill=%d decode=%d reason=%s t=%.4f",
+                decision.prefill_cores, decision.decode_cores, decision.reason, time.monotonic(),
+            )
         logger.debug(
             "pd split: prefill=%d decode=%d reason=%s p_pressure=%.2f d_pressure=%.2f",
             decision.prefill_cores,

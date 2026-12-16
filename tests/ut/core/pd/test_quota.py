@@ -15,9 +15,30 @@ import pd_test_support  # noqa: E402,F401
 from vllm_ascend.core.pd import quota  # noqa: E402
 
 
-class QuotaTest(unittest.TestCase):
+class _NoNativeMixin:
+    """Pin the pure-Python quota path.
+
+    Without this the assertions depend on whether ``vllm_ascend_C`` happens to
+    be built in the environment running the tests: with a live extension
+    ``clear_quota`` lands on 0 ("unlimited") instead of the -1 sentinel, and
+    ``promote_extension``/``verify_native`` report a working bridge.
+    """
+
+    def setUp(self) -> None:
+        self._saved = (quota._native_set, quota._native_get,
+                       quota._extension_path, quota._PROMOTED)
+        quota._native_set = lambda n: False
+        quota._native_get = lambda: None
+        quota._extension_path = lambda: None
+        quota._PROMOTED = False
+
     def tearDown(self) -> None:
+        (quota._native_set, quota._native_get,
+         quota._extension_path, quota._PROMOTED) = self._saved
         quota.clear_quota()
+
+
+class QuotaTest(_NoNativeMixin, unittest.TestCase):
 
     def test_set_and_get_roundtrip(self) -> None:
         quota.set_quota(7)
@@ -62,7 +83,7 @@ class QuotaTest(unittest.TestCase):
             quota.split_for_side(20, 6, "sideways")
 
 
-class NativeBridgeTest(unittest.TestCase):
+class NativeBridgeTest(_NoNativeMixin, unittest.TestCase):
     """The bridge must report "missing", never silently "0 cores".
 
     0 is a legal value (unlimited), so a dead bridge and a working bridge are

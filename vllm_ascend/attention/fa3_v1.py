@@ -1,5 +1,10 @@
 import torch
-from flash_attn_npu_v3 import flash_attn_with_kvcache as _fa3_fn  # type: ignore[import-not-found]
+
+try:
+    from flash_attn_npu_v3 import flash_attn_with_kvcache as _fa3_fn  # type: ignore[import-not-found]
+except ImportError:
+    # Community CATLASS flash-attn-npu ships the v3 API as ``flash_attn_npu_3``.
+    from flash_attn_npu_3 import flash_attn_with_kvcache as _fa3_fn  # type: ignore[import-not-found]
 from vllm.v1.attention.backend import AttentionBackend  # type: ignore
 
 from vllm_ascend.attention.attention_v1 import (
@@ -54,10 +59,13 @@ class AscendFAImpl(AscendAttentionBackendImpl):
                 "Please disable sliding window or use the default FIA backend."
             )
         if not self.vllm_config.model_config.enforce_eager:
+            import os
+
             from vllm.config.compilation import CUDAGraphMode
 
             cudagraph_mode = self.vllm_config.compilation_config.cudagraph_mode
-            if cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+            force_fa3 = os.environ.get("VLLM_ASCEND_FORCE_FA3", "0").strip().lower() in ("1", "true")
+            if cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY and not force_fa3:
                 raise ValueError(
                     "AscendFAImpl does not support ACL graph capture with "
                     "FULL_DECODE_ONLY mode. Please set enforce_eager=True or "
